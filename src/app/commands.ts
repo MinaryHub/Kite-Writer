@@ -642,6 +642,7 @@ export const commands: Record<string, Command> = {
   'tools.shortcuts': { label: '단축키 목록', icon: 'Keyboard', shortcut: 'Shift+F1', keys: ['Shift+F1'], run: () => app.openDialog('shortcuts') },
   'tools.mcp': { label: 'AI 앱 연결 (MCP)...', icon: 'Plug', run: () => app.openDialog('mcp') },
   'tools.about': { label: 'Kite 정보', icon: 'Info', run: () => app.openDialog('about') },
+  'tools.update': { label: '업데이트 확인...', icon: 'RefreshCw', run: () => void import('../updateFlow').then((m) => m.checkForUpdate(true)) },
   'tools.sponsor': { label: '후원하기 (GitHub Sponsors)', icon: 'Heart', run: () => openSponsor() },
   'tools.contact': { label: '문의하기...', icon: 'Mail', run: () => openContact(), enabled: () => contactAvailable() },
   'tools.privacyPolicy': { label: '개인정보 처리방침', icon: 'ShieldCheck', run: () => app.openDialog('legal', { kind: 'privacy' }) },
@@ -771,7 +772,7 @@ function setGovNumbering() {
 }
 
 /** 보호된 문서(배포용)에서도 되는 명령: 보기·이동·찾기·파일 열기/닫기·도움말 (복사·인쇄는 막지 않았을 때만) */
-const PROTECT_OK = /^(view\.|window\.|page\.(prev|next)$|edit\.(find|findNext|goto|selectAll)$|file\.(new|open|template|close|exit|info|share|preview)$|tools\.(palette|prefs|shortcuts|about|contact|sponsor|privacyPolicy|licenses|wordCount)$)/;
+const PROTECT_OK = /^(view\.|window\.|page\.(prev|next)$|edit\.(find|findNext|goto|selectAll)$|file\.(new|open|template|close|exit|info|share|preview)$|tools\.(palette|prefs|shortcuts|about|update|contact|sponsor|privacyPolicy|licenses|wordCount)$)/;
 function protectAllows(id: string): boolean {
   const p = app.active?.protect;
   if (!p) return true;

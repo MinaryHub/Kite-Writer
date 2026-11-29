@@ -350,6 +350,24 @@ export const platform = {
   showItemInFolder(p: string) {
     api?.showItemInFolder(p);
   },
+  /**
+   * 업데이트 확인: 이 판이 앱 안에서 업데이트하는지와 GitHub 최신 릴리스 정보.
+   * target null: 스토어판·브라우저처럼 앱 안에서 업데이트하지 않는 판
+   */
+  async updateCheck(): Promise<{ target: 'android' | 'windows' | null; json?: unknown }> {
+    if (isAndroid) return android.hasUpdateCheck() ? { target: 'android', json: await android.updateCheck() } : { target: null };
+    if (api?.updateCheck) {
+      const r = await api.updateCheck();
+      return r.supported ? { target: 'windows', json: r.json } : { target: null };
+    }
+    return { target: null };
+  },
+  /** 윈도우 설치판: 설치 파일을 받아 조용히 설치하고 다시 실행한다 */
+  updateInstall(url: string, onProgress?: (p: number) => void): Promise<boolean> {
+    if (!api?.updateInstall) return Promise.resolve(false);
+    const off = onProgress ? api.onUpdateProgress(onProgress) : () => {};
+    return api.updateInstall(url).finally(off);
+  },
   openExternal(url: string) {
     if (api) api.openExternal(url);
     else if (isAndroid) android.openExternal(url);

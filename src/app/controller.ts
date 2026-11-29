@@ -53,6 +53,8 @@ export interface Prefs {
   userName: string;
   /** 축소해서 쪽이 가로로 둘 이상 들어가면 여러 쪽 보기로 바꾼다 (한글처럼) */
   autoMultiPage?: boolean;
+  /** 시작할 때 새 버전이 나왔는지 확인한다 (하루 한 번. 없으면 켬) */
+  updateCheck?: boolean;
 }
 
 export interface ViewOptions {
@@ -250,6 +252,8 @@ export class AppController {
     platform.mcp.ready();
     this.restartAutosave();
     this.emit();
+    // 새 버전 알림: 시작 직후의 일(복구·열기)을 방해하지 않게 조금 뒤에
+    setTimeout(() => void import('../updateFlow').then((m) => m.checkForUpdate(false)).catch(() => {}), 8000);
   }
 
   private prefsTimer: any = null;

@@ -1,7 +1,9 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
 
-    <!-- 인터넷 권한을 두지 않는다: 문서는 기기 밖으로 나가지 않는다 (AI·공동 편집은 데스크톱 앱 전용) -->
+    <!-- 인터넷 권한은 업데이트 알림(GitHub 의 최신 릴리스 정보 읽기)에만 쓴다. 웹 화면의 인터넷 요청은 모두 막아
+         문서는 기기 밖으로 나가지 않는다 (MainActivity.ShellClient, AI·공동 편집은 데스크톱 앱 전용) -->
+    <uses-permission android:name="android.permission.INTERNET" />
 
     <application
         android:allowBackup="false"

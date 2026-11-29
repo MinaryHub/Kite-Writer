@@ -24,6 +24,7 @@ interface KiteAndroidNative {
   autosaveWrite?(cb: number, id: string, json: string): void;
   autosaveRemove?(id: string): void;
   autosaveList?(cb: number): void;
+  updateCheck?(cb: number): void;
 }
 
 declare global {
@@ -166,6 +167,9 @@ export const android = {
   autosaveWrite: (id: string, json: string) => call<boolean>((cb) => native!.autosaveWrite!(cb, id, json)),
   autosaveRemove: (id: string) => native!.autosaveRemove!(id),
   autosaveList: () => call<{ id: string; json: string; mtime: number }[]>((cb) => native!.autosaveList!(cb)).then((a) => a || []),
+  /** 업데이트 확인을 할 수 있는 셸인가 (1.5.5 전 셸은 인터넷 권한이 없다) */
+  hasUpdateCheck: () => !!native?.updateCheck,
+  updateCheck: () => call<string>((cb) => native!.updateCheck!(cb)).then((t) => JSON.parse(t || 'null')),
 };
 
 function bytesToBase64(b: Uint8Array): string {

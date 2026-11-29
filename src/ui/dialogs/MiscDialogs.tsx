@@ -596,6 +596,12 @@ export function PrefsDialog({ onClose }: { onClose: () => void }) {
           어두운 테마에서 종이도 어둡게 (화면에서만, 인쇄는 그대로)
         </label>
       </Fieldset>
+      <Fieldset legend="업데이트">
+        <label className="check">
+          <input type="checkbox" checked={p.updateCheck !== false} onChange={(e) => setP({ ...p, updateCheck: e.target.checked })} />
+          시작할 때 새 버전이 나왔는지 확인 (하루 한 번, GitHub 의 릴리스 정보만 읽음)
+        </label>
+      </Fieldset>
       <Fieldset legend="저장">
         <div className="form-grid">
           <label>자동 저장 간격</label>
