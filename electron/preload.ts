@@ -10,6 +10,17 @@ const api = {
   imageDialog: (): Promise<{ name: string; data: Uint8Array }[]> => ipcRenderer.invoke('file:image-dialog'),
   showItemInFolder: (p: string) => ipcRenderer.invoke('shell:show-item', p),
   openExternal: (url: string) => ipcRenderer.invoke('shell:open-external', url),
+  /** 최신 릴리스 정보 (설치판 윈도우만: 아니면 supported false) */
+  updateCheck: (): Promise<{ supported: boolean; json?: unknown }> => ipcRenderer.invoke('update:check'),
+  /** 설치 파일을 받아 조용히 설치하고 다시 실행한다 (받는 동안 진행률 0~1) */
+  updateInstall: (url: string): Promise<boolean> => ipcRenderer.invoke('update:install', url),
+  onUpdateProgress: (cb: (p: number) => void) => {
+    const h = (_e: unknown, p: number) => cb(p);
+    ipcRenderer.on('update:progress', h);
+    return () => {
+      ipcRenderer.removeListener('update:progress', h);
+    };
+  },
   getRecent: (): Promise<string[]> => ipcRenderer.invoke('recent:get'),
   addRecent: (p: string): Promise<string[]> => ipcRenderer.invoke('recent:add', p),
   clearRecent: (): Promise<string[]> => ipcRenderer.invoke('recent:clear'),

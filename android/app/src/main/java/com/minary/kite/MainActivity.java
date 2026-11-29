@@ -66,6 +66,8 @@ public class MainActivity extends ComponentActivity {
     static final String START_URL = ORIGIN + "/index.html";
     /** 문서 경로는 "<content uri>#/<파일 이름>" 꼴이다. 웹 쪽 baseName() 이 그대로 파일 이름을 얻는다. */
     static final String NAME_SEP = "#/";
+    /** 업데이트 알림: 최신 릴리스 정보 */
+    static final String UPDATE_API = "https://api.github.com/repos/MinaryHub/Kite-Writer/releases/latest";
 
     private WebView webView;
     private final ExecutorService io = Executors.newSingleThreadExecutor();
@@ -349,6 +351,40 @@ public class MainActivity extends ComponentActivity {
         @JavascriptInterface
         public void setTitle(String title) {
             runOnUiThread(() -> setTaskDescription(new ActivityManager.TaskDescription(title)));
+        }
+
+        /** GitHub 의 최신 릴리스 정보(JSON 글). 업데이트 알림에만 쓰는 유일한 인터넷 요청이다 */
+        @JavascriptInterface
+        public void updateCheck(int cb) {
+            io.execute(() -> {
+                java.net.HttpURLConnection c = null;
+                try {
+                    c = (java.net.HttpURLConnection) new java.net.URL(UPDATE_API).openConnection();
+                    c.setConnectTimeout(10000);
+                    c.setReadTimeout(15000);
+                    c.setRequestProperty("Accept", "application/vnd.github+json");
+                    c.setRequestProperty("User-Agent", "Kite-Android");
+                    int code = c.getResponseCode();
+                    if (code != 200) {
+                        reject(cb, "업데이트 정보를 읽지 못했습니다 (" + code + ")");
+                        return;
+                    }
+                    ByteArrayOutputStream out = new ByteArrayOutputStream();
+                    try (InputStream in = c.getInputStream()) {
+                        byte[] buf = new byte[16384];
+                        int n;
+                        while ((n = in.read(buf)) > 0) {
+                            out.write(buf, 0, n);
+                            if (out.size() > 2_000_000) throw new IOException("업데이트 정보가 너무 큽니다.");
+                        }
+                    }
+                    resolve(cb, out.toString("UTF-8"));
+                } catch (Exception e) {
+                    reject(cb, e.getMessage());
+                } finally {
+                    if (c != null) c.disconnect();
+                }
+            });
         }
 
         @JavascriptInterface
@@ -700,7 +736,12 @@ public class MainActivity extends ComponentActivity {
         @Override
         public WebResourceResponse shouldInterceptRequest(WebView view, WebResourceRequest request) {
             Uri u = request.getUrl();
-            if (!HOST.equals(u.getHost())) return null;
+            if (!HOST.equals(u.getHost())) {
+                // 웹 화면은 인터넷에 닿지 않는다 (인터넷 권한은 업데이트 확인용: 네이티브 쪽 updateCheck 만 쓴다)
+                String scheme = u.getScheme();
+                if ("http".equals(scheme) || "https".equals(scheme)) return new WebResourceResponse("text/plain", "utf-8", 403, "Forbidden", new HashMap<>(), null);
+                return null;
+            }
             String path = u.getPath() == null ? "/" : u.getPath();
             if (path.equals("/__kite/read")) return readDocument(u.getQueryParameter("path"));
             return Assets.respond(MainActivity.this, path);
