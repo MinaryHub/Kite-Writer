@@ -20,7 +20,7 @@ export function PageView({ tab, active, hidden = false }: { tab: DocTab; active:
   const app = useApp();
   const [, force] = useReducer((x: number) => x + 1, 0);
   const wsRef = useRef<HTMLDivElement>(null);
-  usePinchZoom(wsRef);
+  usePinchZoom(wsRef, { anchorSelector: '.stage' });
   const stageRef = useRef<HTMLDivElement>(null);
   useEffect(() => tab.subscribe(force), [tab]);
 
@@ -66,13 +66,15 @@ export function PageView({ tab, active, hidden = false }: { tab: DocTab; active:
   });
 
   useEffect(() => {
-    if (active) {
-      viewState.zoom = zoom;
-      // 배율·탭 전환은 문서 px 좌표가 그대로이므로 전체가 아니라 필요한 만큼만
-      tab.editor.storage.pagination.refresh();
-      if (wsRef.current && tab.scrollTop) wsRef.current.scrollTop = tab.scrollTop;
-    }
+    if (active) viewState.zoom = zoom;
   }, [active, zoom]);
+
+  useEffect(() => {
+    if (!active) return;
+    // 탭 전환 시 필요한 만큼만 다시 배치하고 보던 스크롤 자리로 돌아간다
+    tab.editor.storage.pagination.refresh();
+    if (wsRef.current && tab.scrollTop) wsRef.current.scrollTop = tab.scrollTop;
+  }, [active, tab]);
 
   // 화면 맞춤 / 쪽 이동
   useEffect(() => {

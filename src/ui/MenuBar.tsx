@@ -229,6 +229,7 @@ function recentItems(): MenuEntry[] {
 
 export function MenuList({ items, close }: { items: MenuEntry[]; close: () => void }) {
   const [sub, setSub] = useState<number | null>(null);
+  const hoverSub = useRef<number | null>(null);
   return (
     <>
       {items.map((it, i) => {
@@ -242,9 +243,15 @@ export function MenuList({ items, close }: { items: MenuEntry[]; close: () => vo
             <div
               key={i}
               className={'menu-item' + (disabled ? ' disabled' : '')}
-              onMouseEnter={() => setSub(null)}
+              onPointerEnter={(e) => {
+                if (e.pointerType === 'mouse') {
+                  hoverSub.current = null;
+                  setSub(null);
+                }
+              }}
               onMouseDown={(e) => e.preventDefault()}
-              onClick={() => {
+              onClick={(e) => {
+                e.stopPropagation();
                 if (disabled) return;
                 close();
                 setTimeout(() => runCommand(it), 0);
@@ -261,10 +268,22 @@ export function MenuList({ items, close }: { items: MenuEntry[]; close: () => vo
             <div
               key={i}
               className="menu-item"
-              onMouseEnter={() => setSub(i)}
+              onPointerEnter={(e) => {
+                if (e.pointerType === 'mouse') {
+                  hoverSub.current = i;
+                  setSub(i);
+                }
+              }}
               onMouseDown={(e) => e.preventDefault()}
-              // 터치 화면: 눌러서 펼친다
-              onClick={() => setSub(i)}
+              // 터치 화면: 눌러서 펼치고 다시 누르면 접는다 (마우스 호버 직후 클릭은 접지 않는다)
+              onClick={(e) => {
+                e.stopPropagation();
+                if (hoverSub.current === i) {
+                  hoverSub.current = null;
+                  return;
+                }
+                setSub((s) => (s === i ? null : i));
+              }}
             >
               <span className="mi-icon" />
               <span className="mi-label">{it.label}</span>
@@ -281,9 +300,15 @@ export function MenuList({ items, close }: { items: MenuEntry[]; close: () => vo
           <div
             key={i}
             className={'menu-item' + (it.disabled ? ' disabled' : '')}
-            onMouseEnter={() => setSub(null)}
+            onPointerEnter={(e) => {
+              if (e.pointerType === 'mouse') {
+                hoverSub.current = null;
+                setSub(null);
+              }
+            }}
             onMouseDown={(e) => e.preventDefault()}
-            onClick={() => {
+            onClick={(e) => {
+              e.stopPropagation();
               if (it.disabled) return;
               close();
               setTimeout(() => it.run(), 0);
@@ -306,6 +331,7 @@ export function MenuBar() {
   appRef = app;
   const [open, setOpen] = useState<number | null>(null);
   const ref = useRef<HTMLDivElement>(null);
+  const mouseOpened = useRef(false);
   useOutsideClose(open !== null, () => setOpen(null), ref);
   // Alt+글자 로 메뉴 열기 (commands.ts 의 단축키 처리가 알린다)
   useEffect(() => {
@@ -326,7 +352,28 @@ export function MenuBar() {
       </div>
       {MENUS.map((m, i) => (
         <div key={m.label} className={'menu-root' + (open === i ? ' open' : '')}>
-          <button onMouseDown={(e) => (e.preventDefault(), setOpen(open === i ? null : i))} onMouseEnter={() => open !== null && setOpen(i)}>
+          <button
+            type="button"
+            onPointerDown={(e) => {
+              if (e.pointerType === 'mouse') {
+                mouseOpened.current = true;
+                setOpen((o) => (o === i ? null : i));
+              } else {
+                mouseOpened.current = false;
+              }
+            }}
+            onMouseDown={(e) => e.preventDefault()}
+            onClick={() => {
+              if (mouseOpened.current) {
+                mouseOpened.current = false;
+                return;
+              }
+              setOpen((o) => (o === i ? null : i));
+            }}
+            onPointerEnter={(e) => {
+              if (e.pointerType === 'mouse' && open !== null) setOpen(i);
+            }}
+          >
             {m.label}
           </button>
           {open === i && (

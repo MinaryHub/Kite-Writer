@@ -6,6 +6,7 @@ import android.app.AlertDialog;
 import android.content.ActivityNotFoundException;
 import android.content.ClipData;
 import android.content.Intent;
+import android.graphics.Color;
 import android.net.Uri;
 import android.os.Bundle;
 import android.os.CancellationSignal;
@@ -28,15 +29,15 @@ import android.webkit.WebViewClient;
 import android.widget.FrameLayout;
 
 import androidx.activity.ComponentActivity;
+import androidx.activity.EdgeToEdge;
 import androidx.activity.OnBackPressedCallback;
+import androidx.activity.SystemBarStyle;
 import androidx.activity.result.ActivityResult;
 import androidx.activity.result.ActivityResultLauncher;
 import androidx.activity.result.contract.ActivityResultContracts;
 import androidx.core.graphics.Insets;
 import androidx.core.view.ViewCompat;
-import androidx.core.view.WindowCompat;
 import androidx.core.view.WindowInsetsCompat;
-import androidx.core.view.WindowInsetsControllerCompat;
 
 import org.json.JSONArray;
 import org.json.JSONException;
@@ -86,6 +87,13 @@ public class MainActivity extends ComponentActivity {
     @SuppressLint("SetJavaScriptEnabled")
     @Override
     protected void onCreate(Bundle savedInstanceState) {
+        // 화면 끝까지 그린다 (안드로이드 15 부터는 강제. 그 아래 판도 같게 맞춰 여백을 한 곳에서 다룬다).
+        // 짙은 바탕(kite_navy) 위의 상태 표시줄·탐색 막대 아이콘은 밝게, 배경은 투명으로 둔다.
+        EdgeToEdge.enable(
+                this,
+                SystemBarStyle.dark(Color.TRANSPARENT),
+                SystemBarStyle.dark(Color.TRANSPARENT)
+        );
         super.onCreate(savedInstanceState);
 
         openDocLauncher = registerForActivityResult(new ActivityResultContracts.StartActivityForResult(), this::onOpenDocResult);
@@ -93,11 +101,9 @@ public class MainActivity extends ComponentActivity {
         chooserLauncher = registerForActivityResult(new ActivityResultContracts.StartActivityForResult(), this::onChooserResult);
 
         webView = new WebView(this);
-        // 화면 끝까지 그린다 (안드로이드 15 부터는 강제. 그 아래 판도 같게 맞춰 여백을 한 곳에서 다룬다).
         // WebView 는 제 안 여백(padding)을 무시하고 웹 화면을 맨 위부터 그리므로, WebView 를 감싼 틀에
         // 상태 표시줄·탐색 막대·화면 홈·키보드만큼 안 여백을 준다. WebView 에 주면 메뉴 막대가 상태 표시줄 밑에 깔려
-        // 보이기만 하고 눌리지 않는다 (그 자리의 터치는 상태 표시줄이 가져간다)
-        WindowCompat.setDecorFitsSystemWindows(getWindow(), false);
+        // 보이기만 하고 눌리지 않는다 (그 자리의 터치는 상태 표시줄이 가져간다).
         FrameLayout root = new FrameLayout(this);
         // 여백 자리(상태 표시줄·탐색 막대 뒤)의 색
         root.setBackgroundColor(getColor(R.color.kite_navy));
@@ -106,12 +112,15 @@ public class MainActivity extends ComponentActivity {
         ViewCompat.setOnApplyWindowInsetsListener(root, (v, insets) -> {
             Insets bars = insets.getInsets(WindowInsetsCompat.Type.systemBars() | WindowInsetsCompat.Type.displayCutout() | WindowInsetsCompat.Type.ime());
             v.setPadding(bars.left, bars.top, bars.right, bars.bottom);
-            return WindowInsetsCompat.CONSUMED;
+            // WebView 쪽으로 이미 처리한 여백만 0으로 비워 넘긴다 (CONSUMED 를 돌려주면 키보드가 닫힐 때
+            // WebView M136+ 에 옛 여백이 남는 ghost padding 이 생길 수 있다).
+            return new WindowInsetsCompat.Builder(insets)
+                    .setInsets(WindowInsetsCompat.Type.systemBars(), Insets.NONE)
+                    .setInsets(WindowInsetsCompat.Type.displayCutout(), Insets.NONE)
+                    .setInsets(WindowInsetsCompat.Type.ime(), Insets.NONE)
+                    .build();
         });
-        // 짙은 바탕 위의 상태 표시줄·탐색 막대 아이콘은 밝게
-        WindowInsetsControllerCompat sysBars = WindowCompat.getInsetsController(getWindow(), root);
-        sysBars.setAppearanceLightStatusBars(false);
-        sysBars.setAppearanceLightNavigationBars(false);
+        ViewCompat.requestApplyInsets(root);
 
         WebSettings s = webView.getSettings();
         s.setJavaScriptEnabled(true);

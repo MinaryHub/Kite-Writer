@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
-import { useApp } from '../app/hooks';
+import { useApp, usePinchZoom } from '../app/hooks';
 import { buildPrintPages, computeGeom } from '../print';
 import { Icon } from './Icon';
 
@@ -57,15 +57,36 @@ export function PreviewModal() {
   const [fitZoom, setFitZoom] = useState<number | null>(null);
   const open = app.previewOpen && !!tab;
   const zoom = prefs.fit === 'custom' ? prefs.zoom : fitZoom ?? prefs.zoom;
+  const zoomRef = useRef(zoom);
+  zoomRef.current = zoom;
+  const pinchingRef = useRef(false);
 
-  const update = useCallback((p: Partial<PvPrefs>) => {
+  const update = useCallback((p: Partial<PvPrefs>, persist = true) => {
     setPrefs((old) => {
       const next = { ...old, ...p };
-      savePrefs(next);
+      if (persist) savePrefs(next);
       return next;
     });
   }, []);
   const setZoom = useCallback((z: number) => update({ fit: 'custom', zoom: clampZoom(z) }), [update]);
+
+  usePinchZoom(bodyRef, {
+    enabled: open,
+    anchorSelector: '.pv-pages',
+    getZoom: () => zoomRef.current,
+    setZoom: (z, pinching) => {
+      pinchingRef.current = pinching;
+      const clamped = Math.max(MIN_ZOOM, Math.min(MAX_ZOOM, Math.round(z * 1000) / 1000));
+      zoomRef.current = clamped;
+      update({ fit: 'custom', zoom: clamped }, !pinching);
+    },
+    onEnd: () => {
+      pinchingRef.current = false;
+      const finalZ = clampZoom(zoomRef.current);
+      zoomRef.current = finalZ;
+      update({ fit: 'custom', zoom: finalZ }, true);
+    },
+  });
 
   // 쪽 그리기
   useEffect(() => {
@@ -124,11 +145,11 @@ export function PreviewModal() {
     [],
   );
 
-  // 배율·배치가 바뀌어도 보던 쪽에 머문다
+  // 배율·배치가 바뀌어도 보던 쪽에 머문다 (두 손가락 확대/축소 중에는 손가락 중심을 유지)
   const curRef = useRef(cur);
   curRef.current = cur;
   useLayoutEffect(() => {
-    if (open && curRef.current > 1) goTo(curRef.current);
+    if (open && !pinchingRef.current && curRef.current > 1) goTo(curRef.current);
   }, [open, zoom, prefs.layout, goTo]);
 
   // 스크롤하면 지금 보이는 쪽

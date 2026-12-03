@@ -139,14 +139,15 @@ export function Seg<T extends string>(props: { value: T; options: { value: T; la
 export function useOutsideClose(open: boolean, close: () => void, ref: React.RefObject<HTMLElement | null>) {
   useEffect(() => {
     if (!open) return;
-    const h = (e: MouseEvent) => {
+    const h = (e: Event) => {
       if (ref.current && !ref.current.contains(e.target as Node)) close();
     };
     const k = (e: KeyboardEvent) => e.key === 'Escape' && close();
-    setTimeout(() => window.addEventListener('mousedown', h), 0);
+    const t = setTimeout(() => window.addEventListener('pointerdown', h), 0);
     window.addEventListener('keydown', k);
     return () => {
-      window.removeEventListener('mousedown', h);
+      clearTimeout(t);
+      window.removeEventListener('pointerdown', h);
       window.removeEventListener('keydown', k);
     };
   }, [open]);

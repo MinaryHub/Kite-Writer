@@ -768,16 +768,18 @@ export class AppController {
   }
 
   // ---------------- 보기 ----------------
-  setZoom(z: number, mode: AppController['zoomMode'] = 'custom') {
+  setZoom(z: number, mode: AppController['zoomMode'] = 'custom', opts?: { pinching?: boolean }) {
     const prev = this.zoom;
-    const zoom = Math.max(0.25, Math.min(4, Math.round(z * 100) / 100));
+    const pinching = !!opts?.pinching;
+    const prec = pinching ? 1000 : 100;
+    const zoom = Math.max(0.25, Math.min(4, Math.round(z * prec) / prec));
     // 창 크기를 바꾸는 동안 맞춤 배율이 그대로면 다시 그리지 않는다
-    if (zoom === prev && mode === this.zoomMode) return;
+    if (zoom === prev && mode === this.zoomMode && !pinching) return;
     viewState.zoom = zoom;
     this.zoom = zoom;
     this.zoomMode = mode;
-    // 사용자가 배율을 바꿀 때만 (폭·쪽 맞춤은 아님): 줄여서 쪽이 가로로 둘 들어가면 여러 쪽 보기로, 다시 키우면 돌아온다
-    if (mode === 'custom' && this.prefs.autoMultiPage !== false && zoom !== prev) {
+    // 사용자가 배율을 바꿀 때만 (폭·쪽 맞춤이나 두 손가락 확대 도중은 아님): 줄여서 쪽이 가로로 둘 들어가면 여러 쪽 보기로, 다시 키우면 돌아온다
+    if (!pinching && mode === 'custom' && this.prefs.autoMultiPage !== false && zoom !== prev) {
       if (!this.multiPage && zoom < prev && this.fitsTwoPages(zoom)) {
         this.autoMultiFrom = prev;
         this.multiPage = true;
@@ -788,6 +790,25 @@ export class AppController {
     }
     this.emit();
     // 배율은 CSS 변환이라 쪽 나누기를 다시 잴 필요가 없다 (큰 문서에서 확대/축소 때마다 300ms 가 들었다)
+    if (!pinching) this.savePrefs();
+  }
+
+  /** 두 손가락 확대/축소가 끝난 뒤 최종 배율을 정리·저장하고 필요하면 여러 쪽 보기로 전환한다 */
+  finishPinchZoom(startZoom: number) {
+    const zoom = Math.max(0.25, Math.min(4, Math.round(this.zoom * 100) / 100));
+    viewState.zoom = zoom;
+    this.zoom = zoom;
+    this.zoomMode = 'custom';
+    if (this.prefs.autoMultiPage !== false && zoom !== startZoom) {
+      if (!this.multiPage && zoom < startZoom && this.fitsTwoPages(zoom)) {
+        this.autoMultiFrom = startZoom;
+        this.multiPage = true;
+      } else if (this.multiPage && this.autoMultiFrom != null && zoom > startZoom && !this.fitsTwoPages(zoom)) {
+        this.autoMultiFrom = null;
+        this.multiPage = false;
+      }
+    }
+    this.emit();
     this.savePrefs();
   }
 

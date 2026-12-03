@@ -17,6 +17,7 @@
   --c-surface: #fff;
   --c-surface-2: #f7f8fa;
   --c-surface-3: #eef0f3;
+  --menubar-h: 30px;
   color-scheme: light;
 }
 
@@ -81,7 +82,7 @@ input[type='number'] {
 .menubar {
   display: flex;
   align-items: stretch;
-  height: 30px;
+  height: var(--menubar-h);
   background: var(--c-bar);
   border-bottom: 1px solid var(--c-border);
   padding: 0 4px;
@@ -567,6 +568,7 @@ input[type='number'] {
   overflow: auto;
   background: var(--c-work);
   position: relative;
+  touch-action: pan-x pan-y;
 }
 .workspace.hidden-doc {
   display: none;
@@ -1311,6 +1313,7 @@ input[type='number'] {
   flex: 1;
   overflow: auto;
   padding: 24px;
+  touch-action: pan-x pan-y;
 }
 .preview-modal .pv-pages {
   display: flex;
@@ -2745,11 +2748,14 @@ input[type='number'] {
 
 /* ----- 좁은 화면 (휴대폰·안드로이드 앱) ----- */
 @media (max-width: 760px) {
+  :root {
+    --menubar-h: 38px;
+  }
   /* 옆 창(AI·검사·검토·버전)은 본문을 0 폭으로 밀어내지 않게 화면을 덮어 연다 */
   .ai-panel,
   .side-panel {
     position: fixed;
-    top: 30px;
+    top: var(--menubar-h);
     left: 0;
     right: 0;
     bottom: 0;
@@ -2771,6 +2777,7 @@ input[type='number'] {
     overflow-x: auto;
     overflow-y: hidden;
     scrollbar-width: none;
+    touch-action: pan-x;
   }
   .menubar::-webkit-scrollbar,
   .toolbar.big::-webkit-scrollbar,
@@ -2782,16 +2789,17 @@ input[type='number'] {
   }
   .menu-root > button {
     white-space: nowrap;
-    padding: 0 9px;
+    padding: 0 11px;
+    font-size: 13px;
   }
   /* 메뉴 막대가 가로로 스크롤되므로 펼친 메뉴는 화면 기준으로 놓는다 */
   .menu-pop:not(.menu-sub) {
     position: fixed;
-    top: 30px;
+    top: var(--menubar-h);
     left: 0;
     min-width: 0;
     width: min(340px, 100vw);
-    max-height: calc(100% - 34px);
+    max-height: calc(100% - var(--menubar-h) - 4px);
     overflow-y: auto;
   }
   .menu-sub {
@@ -2837,9 +2845,37 @@ input[type='number'] {
 }
 
 /* 안드로이드 앱 */
+.is-android {
+  --menubar-h: 40px;
+}
 .is-android body,
 .is-android .app {
   -webkit-tap-highlight-color: transparent;
+}
+.is-android .menubar {
+  touch-action: pan-x;
+}
+
+/* 두 손가락 확대/축소 배율 표시 */
+.zoom-hud {
+  position: fixed;
+  left: 50%;
+  bottom: 44px;
+  transform: translateX(-50%);
+  padding: 5px 14px;
+  border-radius: 999px;
+  background: rgba(24, 31, 46, 0.82);
+  color: #fff;
+  font-size: 13px;
+  font-weight: 600;
+  letter-spacing: 0.2px;
+  pointer-events: none;
+  opacity: 0;
+  transition: opacity 0.16s ease;
+  z-index: 2500;
+}
+.zoom-hud.show {
+  opacity: 1;
 }
 
 /* 손가락으로 쓰는 화면: 작은 단추를 누르기 쉽게 */

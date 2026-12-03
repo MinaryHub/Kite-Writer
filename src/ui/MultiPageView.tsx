@@ -16,7 +16,7 @@ export function MultiPageView({ tab }: { tab: DocTab }) {
   const [, force] = useReducer((x: number) => x + 1, 0);
   useEffect(() => tab.subscribe(force), [tab]);
   const wsRef = useRef<HTMLDivElement>(null);
-  usePinchZoom(wsRef);
+  usePinchZoom(wsRef, { anchorSelector: '.mp-grid' });
   const g: PageGeom = computeGeom(tab.settings, PAGE_GAP);
   const zoom = app.zoom;
   const pageCount = Math.max(1, tab.layout.pageCount);
