@@ -168,6 +168,15 @@ export const ParagraphFormat = Extension.create({
             // normal: 한글은 글자 사이 어디서나 나누고 영어 낱말은 지킨다 (break-all 은 영어 낱말도 자른다)
             renderHTML: (attrs: Record<string, any>) => (attrs.breakChar ? { 'data-break': 'char', style: 'word-break: normal' } : {}),
           },
+          /** 한글의 '최소 공백'을 뺀 값(%): 줄이 넘칠 때 빈칸을 그만큼까지 좁혀 한 줄에 넣는다 (0~75, 없으면 좁히지 않는다) */
+          condense: {
+            default: null,
+            parseHTML: (el: HTMLElement) => {
+              const v = +(el.getAttribute('data-condense') || 0);
+              return v > 0 && v <= 75 ? Math.round(v) : null;
+            },
+            renderHTML: (attrs: Record<string, any>) => (attrs.condense ? { 'data-condense': String(attrs.condense) } : {}),
+          },
           /**
            * 한글(HWP)이 배치해 둔 줄: [줄 첫 글자의 문단 안 위치, 줄 폭(px)] 목록과 그때의 문단 내용 크기.
            * 내용 크기가 그대로일 때만 hwpMetrics 가 같은 자리에서 줄을 바꾼다. 화면 전용이라 HTML 로는 나가지 않는다

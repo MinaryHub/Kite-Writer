@@ -142,6 +142,8 @@ export interface ParaStyle {
   outline?: number | null;
   /** 한글 줄 나눔 단위가 글자 */
   breakChar: boolean;
+  /** 한글의 공백 최소값을 뺀 값 (0~75%) */
+  condense?: number;
   /** 문단 테두리 */
   border?: ParaBorder | null;
   /** 쪽 나눔 규칙: w 외톨이줄 방지, n 다음 문단과 함께, l 문단을 나누지 않음 */
@@ -391,7 +393,7 @@ export function charKey(c: CharStyle): string {
 }
 
 export function paraKey(p: ParaStyle): string {
-  return [p.align, p.indentLeft, p.indentRight, p.textIndent, p.spaceBefore, p.spaceAfter, p.lineHeight, p.bg, +p.borderBottom, +p.breakChar, p.border ? JSON.stringify(p.border) : '', p.outline || '', p.keep || '', p.tabs ? JSON.stringify(p.tabs) : ''].join('|');
+  return [p.align, p.indentLeft, p.indentRight, p.textIndent, p.spaceBefore, p.spaceAfter, p.lineHeight, p.bg, +p.borderBottom, +p.breakChar + (p.condense ? ':' + p.condense : ''), p.border ? JSON.stringify(p.border) : '', p.outline || '', p.keep || '', p.tabs ? JSON.stringify(p.tabs) : ''].join('|');
 }
 
 function applyMarks(base: CharStyle, marks: JMark[] | undefined): { style: CharStyle; link: string | null; tab: TabInfo | null; ruby: { text: string; pos: string } | null; compose: string | null } {
@@ -717,6 +719,7 @@ function flattenPara(n: JNode, ctx: Ctx, level: number): FlatPara {
   style.heading = level;
   style.outline = !level && +a.outlineLevel >= 1 && +a.outlineLevel <= 9 ? Math.round(+a.outlineLevel) : null;
   style.breakChar = !!a.breakChar;
+  style.condense = +a.condense > 0 && +a.condense <= 75 ? Math.round(+a.condense) : 0;
   style.keep = typeof a.pageKeep === 'string' ? ['w', 'n', 'l'].filter((c) => a.pageKeep.includes(c)).join('') || null : null;
   style.tabs = cleanTabs(a.tabs);
   const base: CharStyle = { ...ctx.baseChar };

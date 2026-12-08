@@ -4,7 +4,8 @@ import { Plugin, PluginKey, type Transaction } from '@tiptap/pm/state';
 import { Decoration, DecorationSet } from '@tiptap/pm/view';
 import { DEFAULT_FONT, DEFAULT_FONT_SIZE, FIXED_SPACE, hwpToPx } from '../../formats/common';
 import { CELL_VMARGIN_HWP } from '../../formats/hwp/reader';
-import { fontMissing, fontStack, fontWeightFallback } from '../../fonts';
+import { fontMissing, fontStack, fontWeightFallback, isFamilyBoldFace } from '../../fonts';
+import { hftCharEm, isHftFont } from '../../hftWidths';
 import { decorationSet } from '../decoSet';
 
 /**
@@ -32,8 +33,17 @@ const CELL_VMARGIN_PX = hwpToPx(CELL_VMARGIN_HWP);
 let ctx: CanvasRenderingContext2D | null | undefined;
 const widthCache = new Map<string, number>();
 
+/** 폭을 재는 캔버스. 한글은 글자 쌍의 간격을 조정(커닝)하지 않으므로 끈다 (화면도 editor.css 에서 끈다) */
+function measureCtx(): CanvasRenderingContext2D | null {
+  if (ctx === undefined) {
+    ctx = typeof document !== 'undefined' ? document.createElement('canvas').getContext('2d') : null;
+    if (ctx) (ctx as any).fontKerning = 'none';
+  }
+  return ctx;
+}
+
 function measure(font: string, text: string): number | null {
-  if (ctx === undefined) ctx = typeof document !== 'undefined' ? document.createElement('canvas').getContext('2d') : null;
+  const ctx = measureCtx();
   if (!ctx) return null;
   if (ctx.font !== font) ctx.font = font;
   return ctx.measureText(text).width;
@@ -45,7 +55,7 @@ function fontBox(font: string): { a: number; d: number } | null {
   let b = boxCache.get(font);
   if (b !== undefined) return b;
   b = null;
-  if (ctx === undefined) ctx = typeof document !== 'undefined' ? document.createElement('canvas').getContext('2d') : null;
+  const ctx = measureCtx();
   if (ctx) {
     if (ctx.font !== font) ctx.font = font;
     const m = ctx.measureText('한');
@@ -69,15 +79,21 @@ type Lang = 'base' | 'en' | 'hanja' | 'sym';
 
 /**
  * 한글이 글자 모양의 어느 언어 글꼴로 그리는 글자인가 (빈칸은 null: 앞 글자를 따른다).
- * 영문 = 라틴 문자(기본 라틴·라틴-1·확장, 숫자·문장 부호 포함), 한자 = CJK 한자, 기호 = 그 밖의 부호·기호
- * (△ ｢ ∼ ※ ① 등). 한글·일어 등은 한글 글꼴(base).
+ * 언어 칸마다 다른 글꼴을 준 문서를 한글에서 PDF 로 내어 확인한 것:
+ * 영문 = 라틴 문자(기본 라틴·라틴-1·확장·음성 기호, 숫자·문장 부호 포함)와 둥근따옴표(‘ ’ ‚ “ ” „),
+ * 한자 = CJK 한자, 기호 = 그 밖의 부호·기호(… – ※ △ ｢ ∼ ① ㎡ 등)와 그리스·키릴 문자·ˇ ˚ 같은 꾸밈 부호.
+ * 한글 자모는 한글 글꼴(base). 일어 가나는 일어 글꼴이지만 문서에는 보통 한글 글꼴과 같으므로 base 로 둔다.
  */
 function langOf(cp: number): Lang | null {
   if (cp === 0x20 || cp === 0xa0 || cp === FIXED_SPACE) return null;
-  if (cp < 0x250) return 'en';
+  if (cp < 0x2b0 || (cp >= 0x2018 && cp <= 0x201f)) return 'en';
   if ((cp >= 0xac00 && cp <= 0xd7a3) || (cp >= 0x1100 && cp <= 0x11ff) || (cp >= 0x3130 && cp <= 0x318f) || (cp >= 0xa960 && cp <= 0xa97f) || (cp >= 0xd7b0 && cp <= 0xd7ff)) return 'base';
   if ((cp >= 0x4e00 && cp <= 0x9fff) || (cp >= 0x3400 && cp <= 0x4dbf) || (cp >= 0xf900 && cp <= 0xfaff) || cp >= 0x20000) return 'hanja';
-  // 그리스·키릴 문자, 일어 가나 등은 한글 글꼴로
+  // 붙는 꾸밈 부호는 앞 글자를 따른다
+  if (cp >= 0x300 && cp <= 0x36f) return null;
+  // 꾸밈 부호·그리스·키릴 문자는 기호 글꼴
+  if (cp < 0x530) return 'sym';
+  // 그 밖의 문자(히브리·아랍·타이 등)와 일어 가나는 한글 글꼴로
   if (cp < 0x2000 || (cp >= 0x3040 && cp <= 0x30ff)) return 'base';
   return 'sym';
 }
@@ -94,10 +110,57 @@ interface Piece {
   width: number;
   /** 바탕 글꼴과 다른 언어 글꼴 (font-family 를 입힌다) */
   font: string | null;
+  /** 빈칸 하나의 한글 폭(px) */
+  sw?: number;
+  /** 자간을 걸기 전 빈칸 하나의 한글 폭(px): 공백 최소값으로 줄일 수 있는 양은 이 폭의 비율이다 */
+  sw0?: number;
+  /** 글자 하나 뒤에 붙는 한글 자간(px, 평균). 줄 끝 글자의 자간은 줄 폭에 들지 않는다 */
+  tail?: number;
+  /** 줄 첫머리 빈칸: 한글은 양쪽 정렬로 늘리지도, 넘칠 때 좁히지도 않는다 */
+  lead?: boolean;
   /** 줄 끝 빈칸: 폭 0 으로 (한글은 줄 끝 빈칸을 줄 폭에 넣지 않는다) */
   hang?: boolean;
+  /** 줄 바꿈을 Kite 가 하는 문단의 첫머리 빈칸: 양쪽 정렬로 늘어나지 않게 통짜 상자(inline-block)로 둔다 */
+  solid?: boolean;
   /** 문단 머리(글머리표·문단 번호): width 폭의 상자에 놓는다. sb 는 머리 글자 뒤 빈칸의 폭(상자 안에서 없앤다) */
   head?: { align: string; auto: boolean; sb: number };
+}
+
+/** 한컴 전용(HFT) 글꼴을 굵게 했을 때 글자마다 늘어나는 폭 (em) */
+const HFT_BOLD_EM = 0.05;
+
+/**
+ * 한글이 글자 폭을 잡는 단위: 1/25pt (HWPUNIT 4). 폭은 늘 이 단위의 정수다 (한글로 견본을 만들어 PDF 로 잰 것):
+ * - 글자: 글자 크기를 이 단위로 내림한 값(em; 10.5pt → 262)에 글꼴의 글자 폭(em 비율)을 곱해 반올림한다.
+ *   KoPub바탕체 Light(한글 글자 0.936em): 9pt 211, 10pt 234, 10.5pt 245(= 9.80pt — 그대로 곱하면 9.83), 11pt 257, 12pt 281,
+ *   13pt 304, 16pt 374, 20pt 468. 'a'(0.558em): 9pt 126, 10.5pt 146, 12pt 167. 맑은 고딕(1em) 10.5pt 262(= 10.48pt)
+ * - 장평: 그 폭 × 장평을 내림한다 (KoPub돋움체 Medium 20pt: 가 436 → 80% 348, '1' 282 → 225)
+ * - 자간: 그 폭 × 자간을 반올림(0.5 는 0 에서 먼 쪽)해 더한다 (가 245: -2% 240, -5% 233, -10% 220; 436: -10% 392, +20% 523;
+ *   장평 80% 의 '1' 225: -10% → 202)
+ * - 빈칸: 글자 크기(내림하지 않은 값) × 장평 ÷ 2 를 내림하고 자간을 같은 식으로 더한다
+ *   (10.5pt 131, 11pt 137, 10.5pt 장평 90% 118; 131: 자간 -2% 128, -5% 124, -10% 118; 10pt 125: -5% 119)
+ * 한 줄(한글 40자쯤)에 1~2px 이 달라, 맞추지 않으면 줄 끝에 들어가는 글자 수가 한글과 달라진다
+ */
+const HWP_W_UNIT_PX = PT2PX / 25;
+/** 글자·빈칸의 바탕 폭(단위)에 장평(%)과 자간(%)을 건 폭(단위) */
+function hwpUnits(w0: number, ratio: number, spacing: number): number {
+  const w1 = Math.floor((w0 * ratio) / 100 + 1e-9);
+  const d = (w1 * spacing) / 100;
+  return w1 + Math.sign(d) * Math.floor(Math.abs(d) + 0.5 + 1e-9);
+}
+/** 글꼴의 글자 폭(em 비율)을 재는 크기(px) */
+const REF_PX = 200;
+const emCache = new Map<string, number>();
+/** 글꼴(REF_PX 크기의 canvas 글꼴)에서 글자 하나의 폭 (em 비율) */
+function glyphEm(font: string, ch: string): number | null {
+  const key = font + '\n' + ch;
+  let w = emCache.get(key);
+  if (w == null) {
+    const m = measure(font, ch);
+    if (m == null) return null;
+    emCache.set(key, (w = m / REF_PX));
+  }
+  return w;
 }
 
 /**
@@ -128,6 +191,10 @@ function piecesFor(node: PMNode, pos: number, parent: PMNode, cuts: number[]): P
   const spacing = Math.max(-50, Math.min(50, +(ts?.letterSpacing || 0)));
   const f = (ratio / 100) * (1 + spacing / 100);
   const sizePx = sizePt * PT2PX;
+  // 한글이 글자 폭을 잡는 단위(1/25pt)로 내림한 글자 크기, 그 단위로 잡은 빈칸의 폭(px)
+  const emSize = Math.floor(sizePt * 25 + 1e-9);
+  const spw0 = emSize > 0 ? Math.floor((sizePt * 25 * ratio) / 200 + 1e-9) * HWP_W_UNIT_PX : (ratio / 100) * (sizePx / 2);
+  const spw = emSize > 0 ? hwpUnits(Math.floor((sizePt * 25 * ratio) / 200 + 1e-9), 100, spacing) * HWP_W_UNIT_PX : f * (sizePx / 2);
 
   // 문단 머리(글머리표·문단 번호): 한글은 '머리 글자의 폭 + 너비 조정 + 본문과의 거리' 폭의 상자에 머리를 놓는다.
   // 머리 글자의 폭은 영문·숫자·문장 부호는 글꼴의 폭, 그 밖의 글자(기호·한글)는 전각이다 (한글 PDF 로 잰 값:
@@ -142,7 +209,21 @@ function piecesFor(node: PMNode, pos: number, parent: PMNode, cuts: number[]): P
       if (ch.codePointAt(0)! < 0x80) ascii += ch;
       else wide++;
     }
-    const aw = ascii ? measure(font, ascii) : 0;
+    // 영문 글꼴이 HFT 면 한글에서 잰 폭으로 (없는 글자만 잰다)
+    let aw: number | null = 0;
+    let measured = ascii;
+    if (ascii && isHftFont(enFont)) {
+      measured = '';
+      for (const ch of ascii) {
+        const em = hftCharEm(enFont, ch.codePointAt(0)!, 'en');
+        if (em != null) aw += em * sizePx;
+        else measured += ch;
+      }
+    }
+    if (measured) {
+      const m = measure(font, measured);
+      aw = m == null ? null : aw + m;
+    }
     const sb = spaceWidth(`${italic ? 'italic ' : ''}${bold ? 'bold' : 'normal'} ${sizePx}px ${fontStack(family, { canvas: true })}`);
     if (aw == null || sb == null) return null;
     const gap = head.gap != null && Number.isFinite(+head.gap) ? +head.gap : (sizePx * (Number.isFinite(+head.pct) && head.pct != null ? +head.pct : 50)) / 100;
@@ -151,15 +232,24 @@ function piecesFor(node: PMNode, pos: number, parent: PMNode, cuts: number[]): P
   }
 
   // 글꼴이 같은 글자끼리 조각으로 (빈칸은 앞 조각에 붙인다). cuts 에서는 늘 끊는다
-  const segs: { from: number; to: number; font: string }[] = [];
+  // lat: 한컴 전용(HFT) 글꼴의 영문·숫자·문장 부호 — 대신 그리는 글꼴과 폭이 달라 한글의 폭(hftCharEm)으로 맞추는데,
+  // 그 차이가 같은 글꼴의 한글 글자에까지 퍼지지 않도록 따로 끊는다
+  // wide: 한글·한자(글꼴 안에서 폭이 모두 같은 글자)와 나머지(영문·숫자·부호: 글자마다 폭이 다르다)도 따로 끊는다 —
+  // 장평·자간이 걸렸거나 대체 글꼴로 그릴 때. 한글은 글자마다 그 폭에 비례해 줄이고 늘이는데(자간 -5%: 한글 글자
+  // 9.83 → 9.34pt, 'l' 3.04 → 2.88pt) letter-spacing 은 조각의 글자마다 같은 값이라, 한데 두면 조각의 폭은 맞아도
+  // 줄마다 한글·영문이 섞인 정도에 따라 줄 폭이 달라져 줄 바꿈 자리가 어긋난다
+  const segs: { from: number; to: number; font: string; lat: boolean; wide: boolean }[] = [];
   const cutSet = new Set(cuts.map((c) => c - pos));
+  const scaled = Math.abs(f - 1) > 1e-6;
   let i = 0;
   for (const ch of text) {
     const lang = langOf(ch.codePointAt(0)!);
     const font = lang && lang !== 'base' && typeof lf[lang] === 'string' ? lf[lang] : lang ? family : null;
+    const lat = font != null && lang === 'en' && isHftFont(font);
+    const wide = (lang === 'base' || lang === 'hanja') && (scaled || (font != null && fontMissing(font)));
     const last = segs[segs.length - 1];
-    if (last && !cutSet.has(i) && (font == null || font === last.font)) last.to = i + ch.length;
-    else segs.push({ from: i, to: i + ch.length, font: font ?? last?.font ?? family });
+    if (last && !cutSet.has(i) && (font == null || (font === last.font && lat === last.lat && wide === last.wide))) last.to = i + ch.length;
+    else segs.push({ from: i, to: i + ch.length, font: font ?? last?.font ?? family, lat: font != null ? lat : !!last?.lat, wide: font != null ? wide : !!last?.wide });
     i += ch.length;
   }
   const out: Piece[] = [];
@@ -170,7 +260,8 @@ function piecesFor(node: PMNode, pos: number, parent: PMNode, cuts: number[]): P
     const stack = fontStack(s.font, { canvas: true });
     const canvasFont = `${italic ? 'italic ' : ''}${weight} ${sizePx}px ${stack}`;
     // 한글은 굵게 해도 글자 폭이 그대로다 (굵은 글꼴이 따로 있어도 보통 글꼴의 폭). 목표 폭은 보통 굵기로 잰다
-    const plainFont = weight === 'normal' ? canvasFont : `${italic ? 'italic ' : ''}normal ${sizePx}px ${stack}`;
+    // ('KoPub돋움체 Bold' 처럼 굵은 꼴 자체가 문서의 글꼴이면 그 꼴의 폭이 목표다: isFamilyBoldFace)
+    const plainFont = weight === 'normal' || isFamilyBoldFace(s.font) ? canvasFont : `${italic ? 'italic ' : ''}normal ${sizePx}px ${stack}`;
     // 빈칸과 나머지 글자를 따로 맞춘다: 글자는 letter-spacing, 빈칸은 word-spacing 으로
     // (한데 섞어 나누면 줄 끝 글자가 뒤 빈칸 몫까지 떠안아 줄 바꿈 자리가 달라진다)
     const glyphs = part.replace(/[  ]/g, '');
@@ -182,11 +273,32 @@ function piecesFor(node: PMNode, pos: number, parent: PMNode, cuts: number[]): P
     // 같은 폭(전각)이므로, 대체 글꼴의 폭(예: Apple SD Gothic Neo 는 0.865em)이 아니라 1em 을 목표 폭으로 삼아야
     // 한글과 같은 자리에서 줄이 바뀐다. 영문·숫자·기호는 글꼴마다 달라 대체 글꼴의 폭을 그대로 쓴다
     // (한 조각에 한글과 영문이 섞일 수 있으므로 — 영문 글꼴이 따로 없으면 같은 글꼴 — 글자마다 가른다)
+    // HFT 글꼴: 한글에서 잰 폭이 있는 글자(영문·숫자·문장 부호, 몇몇 기호)는 그 폭으로 — fixed 는 그 합(px), free 는 재서 정할 나머지
+    let fixed = 0;
+    let free = glyphs;
+    const hft = isHftFont(s.font);
+    // HCI 글꼴(영문 전용 HFT)은 굵은·기울인 글자가 따로 있고, 그 폭은 대신 그리는 글꼴(Book Antiqua·Arial·Times New Roman)의
+    // 굵은·기울인 글자와 같다 (한글 PDF 로 잰 값: HCI Hollyhock 굵게 '"' +0.12em = Arial Bold). 그때는 표 대신 그 글꼴로 잰다
+    const styled = hft && /^\s*HCI /i.test(s.font) && (bold || italic);
+    if (hft && !styled) {
+      free = '';
+      for (const ch of glyphs) {
+        const cp = ch.codePointAt(0)!;
+        const l = langOf(cp);
+        const em = l === 'en' || l === 'sym' ? hftCharEm(s.font, cp, l) : null;
+        if (em != null) fixed += em * sizePx;
+        else free += ch;
+      }
+      // 한글·영문을 함께 가진 HFT 글꼴(한양·신명·# 계열, 명조·고딕 등)은 굵게 하면 글자마다 폭이 글자 크기의 5% 늘어난다
+      // (TTF 는 그대로). 빈칸은 늘지 않는다. 한글 PDF 로 잰 값: 한양신명조 12pt '가' 11.99 → 굵게 12.59, 15pt 굵게 15.75,
+      // 'a' 6.12 → 6.72. 장평·자간은 늘어난 폭에 곱해진다 (16pt 장평 90% 자간 -10% 굵게: 16.8 × 0.81 = 13.6)
+      if (bold) fixed += HFT_BOLD_EM * sizePx * n;
+    }
     const missing = fontMissing(s.font);
     let cjk = 0;
     let rest = '';
     if (missing) {
-      for (const ch of glyphs) {
+      for (const ch of free) {
         const l = langOf(ch.codePointAt(0)!);
         if (l === 'base' || l === 'hanja') cjk++;
         else rest += ch;
@@ -195,21 +307,44 @@ function piecesFor(node: PMNode, pos: number, parent: PMNode, cuts: number[]): P
     let gw = 0;
     if (n) {
       const wb = measure(canvasFont, glyphs);
-      const wp = cjk ? (rest ? measure(plainFont, rest) : 0) : plainFont === canvasFont ? wb : measure(plainFont, glyphs);
+      const goal = styled ? canvasFont : plainFont;
+      const wp = cjk ? (rest ? measure(goal, rest) : 0) : !free ? 0 : free === glyphs && goal === canvasFont ? wb : measure(goal, free);
       if (wb == null || wp == null) return null;
       // 한글 폭: 글자마다 (보통 굵기의) 글꼴 폭 × 장평 × (1 + 자간)
-      gw = f * (cjk ? wp + cjk * sizePx : wp);
+      const exact = fixed + (cjk ? wp + cjk * sizePx : wp);
+      gw = f * exact;
+      // 한글의 글자 폭 단위(1/25pt)로: 글자마다 반올림한 폭의 합. 글자를 하나씩 잰 합이 통째로 잰 폭과 다르면
+      // (붙는 꾸밈 부호처럼 앞뒤 글자와 어울려 놓이는 글자) 그대로 둔다
+      const refGoal = goal.replace(` ${sizePx}px `, ` ${REF_PX}px `);
+      if (emSize > 0 && refGoal !== goal) {
+        let units = 0;
+        let lin = 0;
+        for (const ch of glyphs) {
+          const cp = ch.codePointAt(0)!;
+          const l = langOf(cp);
+          let em = hft && !styled && (l === 'en' || l === 'sym') ? hftCharEm(s.font, cp, l) : null;
+          if (em == null) em = missing && (l === 'base' || l === 'hanja') ? 1 : glyphEm(refGoal, ch);
+          if (em == null) {
+            lin = NaN;
+            break;
+          }
+          if (hft && !styled && bold) em += HFT_BOLD_EM;
+          units += hwpUnits(Math.round(em * emSize), ratio, spacing);
+          lin += em;
+        }
+        if (Math.abs(lin * sizePx - exact) <= Math.max(0.5, exact * 0.01)) gw = units * HWP_W_UNIT_PX;
+      }
       ls = (gw - wb) / n;
     }
     if (spaces) {
       const sb = spaceWidth(canvasFont);
       if (sb == null) return null;
       // 빈칸은 글꼴과 상관없이 글자 크기의 절반 × 장평 × (1 + 자간)
-      ws = f * (sizePx / 2) - sb - ls;
+      ws = spw - sb - ls;
     }
     if (!isFinite(ls)) ls = 0;
     if (!isFinite(ws)) ws = 0;
-    out.push({ from: pos + s.from, to: pos + s.to, ls, ws, n, spaces, width: gw + spaces * f * (sizePx / 2), font: other ? s.font : null });
+    out.push({ from: pos + s.from, to: pos + s.to, ls, ws, n, spaces, width: gw + spaces * spw, sw: spw, sw0: spw0, tail: n && spacing ? (gw / n) * (spacing / (100 + spacing)) : 0, font: other ? s.font : null });
   }
   return out;
 }
@@ -218,8 +353,14 @@ function piecesFor(node: PMNode, pos: number, parent: PMNode, cuts: number[]): P
 function pieceStyle(p: Piece): string | null {
   // 문단 머리: 정해진 폭의 상자 (머리 글자 뒤 빈칸은 상자 안에서 폭 0)
   if (p.head) return `display: inline-block; width: ${p.width.toFixed(2)}px; text-align: ${p.head.align}; text-indent: 0; white-space: pre; word-spacing: ${(-p.head.sb).toFixed(2)}px`;
-  if (Math.abs(p.ls) < 0.005 && Math.abs(p.ws) < 0.005 && !p.font) return null;
-  return `letter-spacing: ${p.ls.toFixed(3)}px` + (p.spaces ? `; word-spacing: ${p.ws.toFixed(3)}px` : '') + (p.font ? `; font-family: ${fontStack(p.font)}` : '');
+  if (Math.abs(p.ls) < 0.005 && Math.abs(p.ws) < 0.005 && !p.font && !p.solid) return null;
+  return (
+    `letter-spacing: ${p.ls.toFixed(3)}px` +
+    (p.spaces ? `; word-spacing: ${p.ws.toFixed(3)}px` : '') +
+    (p.font ? `; font-family: ${fontStack(p.font)}` : '') +
+    // 통짜 상자: 안의 빈칸은 브라우저의 양쪽 정렬로 늘어나지 않는다 (문단의 들여쓰기는 상자 안에 다시 걸리지 않게)
+    (p.solid ? '; display: inline-block; white-space: pre; text-indent: 0' : '')
+  );
 }
 
 /**
@@ -317,6 +458,7 @@ function lineDecos(node: PMNode, pos: number, pieces: Piece[] | null, out: Decor
   // 한글이 저장한 줄 폭은 문단 왼쪽·오른쪽 여백만 뺀 폭이라 모든 줄이 같다. 들여쓰기(첫 줄)·내어쓰기(둘째 줄부터)로
   // 안으로 들어간 줄은 그만큼 좁다
   const indentPx = (+node.attrs?.textIndent || 0) * PT2PX;
+  const cond = Math.max(0, Math.min(75, +node.attrs?.condense || 0));
   for (let k = 0; k < lines.length; k++) {
     const a = start + lines[k][0];
     const b = k + 1 < lines.length ? start + lines[k + 1][0] : start + node.content.size;
@@ -332,21 +474,48 @@ function lineDecos(node: PMNode, pos: number, pieces: Piece[] | null, out: Decor
     if (!ps.length) continue;
     const w = ps.reduce((s, p) => s + p.width, 0);
     const chars = ps.reduce((s, p) => s + p.n + p.spaces, 0);
-    const sp = ps.reduce((s, p) => s + p.spaces, 0);
+    // 줄 첫머리 빈칸은 늘리거나 좁히는 데서 뺀다 (한글 PDF 로 잰 값: 빈칸 둘로 시작하는 양쪽 정렬 줄의 첫 글자 자리가 늘 같다)
+    const sp = ps.reduce((s, p) => s + (p.lead ? 0 : p.spaces), 0);
     // 자동 내어쓰기 머리: 둘째 줄부터 첫 줄의 시작 자리 + 머리 폭만큼 들어간다
     const target = lines[k][1] - (k === 0 ? Math.max(0, indentPx) : headHang != null ? Math.max(0, indentPx) + headHang : Math.max(0, -indentPx));
     if (!(target > 0) || !chars) continue;
+    // 한글은 줄 끝 글자 뒤의 자간을 줄 폭에 넣지 않는다 (자간이 음수여도 끝 글자가 오른쪽 여백에 닿는다).
+    // CSS 의 letter-spacing 은 끝 글자 뒤에도 붙으므로 그만큼 목표 폭을 옮긴다
+    const endP = ps[ps.length - 1];
+    const goal = align === 'justify' || align === 'distribute' ? target + (endP.n ? endP.tail || 0 : 0) : target;
     // 문단 끝 줄과 줄 바꿈(Shift+Enter) 앞 줄은 양쪽 정렬하지 않는다
     const last = k === lines.length - 1 || node.childBefore(b - start).node?.type.name === 'hardBreak';
-    if (w > target) {
-      const e = (target - w) / chars;
-      for (const p of ps) if (!p.head) p.ls += e;
+    if (w > goal) {
+      // 한글은 줄이 넘치면 먼저 빈칸을 좁혀 한 줄에 넣는다: 빈칸마다 '공백 최소값'(condense)만큼까지이되 20% 를 넘지 않고,
+      // 그래도 남는 몫은 글자 사이에서 고르게 뺀다 (한글 PDF 로 잰 값: 10pt 에서 condense 10 → 빈칸 4.5pt, 20·30·50·75 → 4.0pt 에서
+      // 멈추고 글자 간격이 9.71 → 9.62·9.32·8.99pt 로 줄어든다)
+      let over = w - goal;
+      const cap = Math.min(cond, 20) / 100;
+      const room = cap ? ps.reduce((s, p) => s + (p.lead ? 0 : p.spaces * (p.sw0 || 0)), 0) : 0;
+      if (room > 0) {
+        const r = Math.min(cap, over / room);
+        for (const p of ps) if (!p.lead && p.spaces && p.sw0) p.ws -= r * p.sw0;
+        over -= r * room;
+      }
+      const glyphs = ps.reduce((s, p) => s + (p.head ? 0 : p.n), 0);
+      if (over > 0.01 && cond && glyphs) {
+        // 빈칸은 그대로 두고 글자만 (letter-spacing 은 빈칸에도 붙으므로 word-spacing 으로 되돌린다)
+        const e = -over / glyphs;
+        for (const p of ps) if (!p.head && p.n) {
+          p.ls += e;
+          if (p.spaces) p.ws -= e;
+        }
+      } else if (over > 0.01) {
+        // 공백 최소값이 없는 문단이 넘치는 것은 대신 그린 글꼴의 폭이 달라서다: 글자 사이를 고르게 좁힌다
+        const e = -over / chars;
+        for (const p of ps) if (!p.head) p.ls += e;
+      }
     } else if (align === 'distribute' && chars > 1) {
-      const e = (target - w) / chars;
+      const e = (goal - w) / chars;
       for (const p of ps) p.ls += e;
     } else if (align === 'justify' && !last && sp) {
-      const e = (target - w) / sp;
-      for (const p of ps) p.ws += e;
+      const e = (goal - w) / sp;
+      for (const p of ps) if (!p.lead) p.ws += e;
     }
   }
   if (pieces) for (const p of pieces) if (p.hang) {
@@ -355,6 +524,24 @@ function lineDecos(node: PMNode, pos: number, pieces: Piece[] | null, out: Decor
   }
   out.push(Decoration.node(pos, pos + node.nodeSize, { style: 'white-space: pre' }));
   return true;
+}
+
+/** 지금 보정하는 문서의 본문 폭(px). 모르면(다단 등) null — 플러그인이 보정을 셈하기 직전에 넣는다 */
+let bodyWidthPx: number | null = null;
+
+/** 본문 문단이 (빈칸을 줄이지 않고도) 첫 줄에 다 들어가는가. 폭을 모르면 false */
+function fitsOneLine(node: PMNode, parent: PMNode | null, pieces: Piece[] | null): boolean {
+  if (!pieces || !bodyWidthPx || !parent || parent.type.name !== 'doc') return false;
+  let forced = false;
+  node.forEach((c) => {
+    if (c.type.name === 'hardBreak') forced = true;
+  });
+  if (forced) return false;
+  const a = node.attrs || {};
+  // 첫 줄의 자리: 본문 폭 - 왼쪽·오른쪽 여백 - 첫 줄 들여쓰기 (내어쓰기 문단의 첫 줄은 왼쪽 여백에서 시작한다)
+  const avail = bodyWidthPx - ((+a.indentLeft || 0) + (+a.indentRight || 0) + Math.max(0, +a.textIndent || 0)) * PT2PX;
+  const w = pieces.reduce((s, p) => s + p.width, 0);
+  return w <= avail - 1;
 }
 
 /** from~to 에 걸친 글 덩어리(textblock)들의 보정 */
@@ -373,6 +560,7 @@ function decosIn(doc: PMNode, from: number, to: number, out: Decoration[]) {
     const useLines = Array.isArray(lines) && lines.length > 0 && node.attrs?.hwpLen === node.content.size;
     const cuts: number[] = [];
     const hangs: [number, number][] = [];
+    const leads: [number, number][] = [];
     if (useLines) {
       for (let k = 0; k < lines.length; k++) {
         const a = lines[k][0];
@@ -385,6 +573,27 @@ function decosIn(doc: PMNode, from: number, to: number, out: Decoration[]) {
           cuts.push(pos + 1 + b - trail);
           hangs.push([pos + 1 + b - trail, pos + 1 + b]);
         }
+        // 줄 첫머리 빈칸도 따로 끊는다 (lineDecos 가 늘리거나 좁히지 않게)
+        const lead = t.length - t.replace(/^[  ]+/, '').length;
+        if (lead && lead < t.length - trail && t.length === b - a) {
+          cuts.push(pos + 1 + a + lead);
+          leads.push([pos + 1 + a, pos + 1 + a + lead]);
+        }
+      }
+    } else if (node.type.name === 'paragraph') {
+      // 줄 바꿈을 Kite 가 하는 문단: 문단 첫머리의 빈칸을 따로 끊는다 (아래에서 늘어나지도 좁아지지도 않게 한다)
+      let lead = 0;
+      let more = true;
+      node.forEach((c) => {
+        if (!more) return;
+        const t = c.isText ? c.text || '' : '';
+        const k = t.length - t.replace(/^[  ]+/, '').length;
+        lead += k;
+        if (!c.isText || k < t.length) more = false;
+      });
+      if (lead && lead < node.content.size) {
+        cuts.push(pos + 1 + lead);
+        leads.push([pos + 1, pos + 1 + lead]);
       }
     }
     let maxPt = 0;
@@ -404,7 +613,10 @@ function decosIn(doc: PMNode, from: number, to: number, out: Decoration[]) {
       else measurable = false;
     });
     const all = groups.flat();
-    for (const p of all) p.hang = !p.head && hangs.some(([a, b]) => p.from >= a && p.to <= b);
+    for (const p of all) {
+      p.hang = !p.head && hangs.some(([a, b]) => p.from >= a && p.to <= b);
+      p.lead = !p.head && !p.n && leads.some(([a, b]) => p.from >= a && p.to <= b);
+    }
     // 자동 내어쓰기 머리: 첫 줄은 제자리(왼쪽 여백 + 들여쓰기)에서 시작하고, 둘째 줄부터 머리 폭만큼 들인다
     const headP = all.find((p) => p.head);
     const headHang = headP && headP.head!.auto ? headP.width : null;
@@ -416,6 +628,22 @@ function decosIn(doc: PMNode, from: number, to: number, out: Decoration[]) {
     const inBox = !!parent && (parent.type.name === 'tableCell' || parent.type.name === 'tableHeader' || parent.type.name === 'textBox');
     const boxes = node.type.name === 'paragraph' ? hwpLineBoxes(node, inBox && index === parent!.childCount - 1) : null;
     if (useLines) lineDecos(node, pos, measurable ? all : null, out, boxes, headHang);
+    // 한글 줄 자리가 없는 문단(줄 바꿈을 Kite 가 한다)의 공백 최소값: 한글은 빈칸을 그만큼(20% 까지) 줄여서라도 들어가는 글자까지
+    // 그 줄에 넣는다 (d025: 줄마다 한 글자쯤 더 들어가 29쪽, 빈칸을 줄이지 않으면 32쪽). 빈칸을 최소 폭으로 두어 브라우저가 같은
+    // 자리에서 줄을 바꾸게 한다 — 양쪽 맞춤 줄은 브라우저가 빈칸을 다시 늘려 한글과 같아진다 (맞추지 않는 마지막 줄은 빈칸이 좁게 남는다).
+    // 한 줄에 다 들어가는 문단은 줄일 까닭이 없으므로 그대로 둔다 (본문 문단만 알 수 있다: 본문 폭)
+    // 한글로 잰 기준(함초롬바탕 견본): 제 폭으로 들어가지 않는 첫 글자가 든 낱말은, 넘치는 양이 그 줄 빈칸 폭 합의 공백 최소값(%)
+    // 이하인 데까지 글자를 더 넣는다 (그다음 낱말은 당겨 오지 않는다 — 빈칸이 열댓 개 넘는 줄이 아니면 어차피 들어가지 않는다).
+    // 줄 첫머리의 빈칸은 좁히지 않고(예산에도 들지 않는다) 양쪽 정렬로 늘리지도 않는다: 통짜 상자(solid)로 둔다.
+    // 빈칸 하나가 줄어들 수 있는 양은 자간을 걸기 전 빈칸 폭(sw0)의 공백 최소값(%)이다 — d025 의 줄 866개를 1/25pt 단위로
+    // 따져, 한글이 넣은 줄(넘침 130.75 ≤ 131×20%×5, 235.75 ≤ 131×20%×9)과 넣지 않은 줄(157.75 > 131×20%×6)이 모두 맞는다
+    else if (!boxes && node.type.name === 'paragraph') {
+      for (const p of all) if (p.lead) p.solid = true;
+      const cap = Math.min(Math.max(0, +node.attrs?.condense || 0), 20) / 100;
+      if (cap > 0 && all.some((p) => p.spaces && !p.lead) && !fitsOneLine(node, parent, measurable ? all : null)) {
+        for (const p of all) if (!p.head && !p.lead && p.spaces && p.sw0) p.ws -= cap * p.sw0;
+      }
+    }
     // 앞뒤로 글자를 칠 때 꾸밈이 따라 늘어나게 (글자 묶음의 첫 조각만 앞으로)
     for (const g of groups)
       g.forEach((p, k) => {
@@ -464,8 +692,13 @@ function decosIn(doc: PMNode, from: number, to: number, out: Decoration[]) {
     // 한글은 줄 간격의 여백을 모두 글자 아래에 둔다 (CSS 는 위아래로 반씩). 글자를 반만큼 올려 그리고,
     // 칸의 마지막 줄 아래 여백은 칸 높이에 넣지 않으므로 뺀다
     const lead = leadingPt(node.attrs?.lineHeight, size);
-    // 글자 없이 그림만 든 문단은 줄 높이가 그림 높이다: 글자 줄 간격의 여백을 빼면 칸이 그림보다 낮아진다
-    const objOnly = node.childCount > 0 && maxPt === 0;
+    // 글자 없이 그림만 든 문단은 줄 높이가 그림 높이다: 글자 줄 간격의 여백을 빼면 칸이 그림보다 낮아진다.
+    // 빈칸과 (글자보다 큰) 그림만 든 문단도 같다 (d107: 로고 칸이 그림 뒤의 빈칸 때문에 한글보다 2.7px 낮았다)
+    let bigObj = false;
+    node.forEach((child) => {
+      if (!child.isText && child.type.name !== 'hardBreak' && !child.attrs?.float && +child.attrs?.height >= size * PT2PX) bigObj = true;
+    });
+    const objOnly = node.childCount > 0 && (maxPt === 0 || (bigObj && !node.textContent.trim()));
     if (Math.abs(lead) > 0.05 && !objOnly) {
       styles.push(`transform: translateY(${(-lead / 2).toFixed(2)}pt)`);
       const inCell = parent && (parent.type.name === 'tableCell' || parent.type.name === 'tableHeader');
@@ -537,11 +770,11 @@ function refresh(set: DecorationSet, doc: PMNode, range: [number, number]): Deco
   return set.remove(old).add(doc, out);
 }
 
-export const HwpMetrics = Extension.create<object, { enabled: boolean }>({
+export const HwpMetrics = Extension.create<object, { enabled: boolean; bodyW: (() => number | null) | null }>({
   name: 'hwpMetrics',
 
   addStorage() {
-    return { enabled: false };
+    return { enabled: false, bodyW: null };
   },
 
   addProseMirrorPlugins() {
@@ -553,6 +786,8 @@ export const HwpMetrics = Extension.create<object, { enabled: boolean }>({
           init: () => ({ decos: DecorationSet.empty, pending: null }),
           apply(tr, value, _old, state) {
             if (!storage.enabled) return value.decos === DecorationSet.empty ? value : { decos: DecorationSet.empty, pending: null };
+            // 이 문서의 본문 폭 (한 줄에 들어가는 문단인지 볼 때 쓴다)
+            bodyWidthPx = typeof storage.bodyW === 'function' ? storage.bodyW() : null;
             const meta = tr.getMeta(hwpMetricsKey) as 'all' | 'pending' | undefined;
             if (meta === 'all') return { decos: buildAll(state.doc), pending: null };
             let { decos, pending } = value;
@@ -586,6 +821,7 @@ export const HwpMetrics = Extension.create<object, { enabled: boolean }>({
           const onFonts = () => {
             widthCache.clear();
             boxCache.clear();
+            emCache.clear();
             if (storage.enabled && !view.isDestroyed) view.dispatch(view.state.tr.setMeta(hwpMetricsKey, 'all').setMeta('addToHistory', false));
           };
           const onCompEnd = () =>

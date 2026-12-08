@@ -300,8 +300,8 @@ export function pageHidesOf(tab: DocTab): Map<number, string> {
   return m;
 }
 
-/** 쪽 테두리/배경·바탕쪽. hide: 이 쪽에서 감출 것 (pageHidesOf 의 b·x·m) */
-export function pagePaintHtml(s: DocSettings, g: PageGeom, k: number, hide = ''): string {
+/** 쪽 테두리/배경·바탕쪽. hide: 이 쪽에서 감출 것 (pageHidesOf 의 b·x·m). pages: 전체 쪽 수 (바탕쪽의 쪽 번호 자리에 쓴다) */
+export function pagePaintHtml(s: DocSettings, g: PageGeom, k: number, hide = '', pages = 0): string {
   const pb = s.pageBorder;
   const first = k === 0;
   let html = '';
@@ -351,9 +351,13 @@ export function pagePaintHtml(s: DocSettings, g: PageGeom, k: number, hide = '')
   const mps = Array.isArray(s.masterPages) ? s.masterPages : [];
   if (mps.length && !(first && s.hideFirst?.masterPage) && !hide.includes('m')) {
     const even = pageNumAt(s, k) % 2 === 0;
-    for (const mp of mps) {
-      if (!mp || (mp.type === 'even' && !even) || (mp.type === 'odd' && even)) continue;
-      const inner = blocksHtml(mp.content);
+    // 한글은 그 쪽에 맞는 짝수·홀수 바탕쪽이 있으면 그것만 그리고, 없을 때만 양쪽 바탕쪽을 그린다
+    // (양쪽+홀수 바탕쪽 문서의 홀수 쪽에는 양쪽 바탕쪽이 나오지 않는다 — 한글 2018 로 확인)
+    const own = mps.filter((mp) => mp && mp.type === (even ? 'even' : 'odd'));
+    for (const mp of own.length ? own : mps.filter((x) => x && x.type !== 'even' && x.type !== 'odd')) {
+      // 바탕쪽에 넣은 쪽 번호({{PAGE}})도 머리말·꼬리말처럼 그 쪽의 번호로 바꾼다 (한글은 바탕쪽의 쪽 번호 필드를 쪽마다 채운다)
+      const raw = blocksHtml(mp.content);
+      const inner = raw && raw.includes('{{PAGE') ? hfText(raw, pageNumAt(s, k), pageNumAt(s, Math.max(k, pages - 1)), s.pageNumber?.format || 'digit') : raw;
       if (inner) html += `<div class="kdoc-content master-page${s.hwpMetrics ? ' hwp-metrics' : ''}" style="position:absolute;left:${g.ml}px;top:${g.mt}px;width:${g.contentW}px;height:${g.contentH}px">${inner}</div>`;
     }
   }
@@ -609,7 +613,7 @@ export function buildPrintPage(tab: DocTab, plan: PagePlan, k: number, boxes: Pa
   const bg = pageBackgroundStyle(tab.settings, k);
   if (bg) Object.assign(page.style, bg);
   // 쪽 테두리/배경·바탕쪽 (본문 뒤에)
-  const paint = pagePaintHtml(plan.settings, g, k, pageHidesOf(tab).get(k) || '');
+  const paint = pagePaintHtml(plan.settings, g, k, pageHidesOf(tab).get(k) || '', pageCount);
   if (paint) {
     const holder = document.createElement('div');
     holder.innerHTML = paint;
@@ -632,7 +636,10 @@ export function buildPrintPage(tab: DocTab, plan: PagePlan, k: number, boxes: Pa
     // 높이 없는 블록(떠 있는 개체의 자리 표시)은 쪽 맨 위에 걸쳐 있어도 이 쪽 것이다
     const bt = b.vTop ?? b.top;
     const bb = b.vBottom ?? b.bottom;
-    if (bb < y0 || bt >= y1 || (bb === y0 && bb > bt)) continue;
+    // 블록 자리(offsetTop)는 정수로 반올림되어 있어, 쪽 맨 위의 높이 없는 블록이 쪽 시작(소수: 예 2281.04)보다 살짝 위로 읽힐 수 있다.
+    // 그대로 두면 어느 쪽에도 들지 않아 그 쪽의 떠 있는 개체가 통째로 빠진다 (쪽 사이에는 틈이 있어 앞쪽 것과 헷갈리지 않는다)
+    const slack = bb === bt ? 1 : 0;
+    if (bb < y0 - slack || bt >= y1 || (bb === y0 && bb > bt)) continue;
     const clone = b.el.cloneNode(true) as HTMLElement;
     clone.style.position = 'absolute';
     clone.style.top = `${b.top - y0}px`;

@@ -322,7 +322,7 @@ function paraShapeRec(p: ParaStyle & { bf: number }, tabId = 0): Uint8Array {
   } else if (p.lineHeight) lsVal = Math.round(parseFloat(p.lineHeight) * 100) || 160;
   // bit 7: 한글 줄 나눔 단위 (0 어절, 1 글자), bit 8: 편집 용지 줄 격자
   // bit 28: 이어진 문단의 테두리를 한 상자로
-  const attr1 = (0x100 | (p.breakChar ? 0x80 : 0) | ((ALIGN[p.align] ?? 0) << 2) | (lsType === 1 ? 1 : 0) | (p.border?.c ? 1 << 28 : 0)) >>> 0;
+  const attr1 = (0x100 | (p.breakChar ? 0x80 : 0) | (((p.condense || 0) & 0x7f) << 9) | ((ALIGN[p.align] ?? 0) << 2) | (lsType === 1 ? 1 : 0) | (p.border?.c ? 1 << 28 : 0)) >>> 0;
   b.u32(attr1);
   // 여백 값은 2배로 저장
   b.i32(ptToHwp(p.indentLeft) * 2);
@@ -1005,7 +1005,15 @@ class BodyWriter {
       if (border?.borderOn === 'first') sp |= 1 << 8;
       if (border?.fillOn === 'notFirst') sp |= 1 << 4;
       if (border?.fillOn === 'first') sp |= 1 << 9;
-      new DataView(secd.buffer).setUint32(4, sp, true);
+      // 바탕쪽: 양쪽·짝수·홀수 차례로 있는 것만 쓰고, 어느 것이 있는지는 구역 속성 bit 29·30·31 에 적는다 (한글 2018 로 확인)
+      const masters = (['both', 'even', 'odd'] as const)
+        .map((type, i) => {
+          const mp = (s.masterPages || []).find((x) => x.type === type);
+          return { bit: 29 + i, blocks: mp ? unwrapBoxes(flattenContent((mp.content || []) as any)) : [] };
+        })
+        .filter((m) => m.blocks.length);
+      for (const m of masters) sp |= 1 << m.bit;
+      new DataView(secd.buffer).setUint32(4, sp >>> 0, true);
       w.rec(TAG.CTRL_HEADER, lv, secd);
       w.rec(
         TAG.PAGE_DEF,
@@ -1040,10 +1048,8 @@ class BodyWriter {
         w.rec(TAG.PAGE_BORDER_FILL, lv + 1, new Buf().u32(prop).u16(off[0]).u16(off[1]).u16(off[2]).u16(off[3]).u16(bf).out());
       } else w.rec(TAG.PAGE_BORDER_FILL, lv + 1, hex('01 00 00 00 89 05 89 05 89 05 89 05 01 00'));
       for (let i = 0; i < 2; i++) w.rec(TAG.PAGE_BORDER_FILL, lv + 1, hex('01 00 00 00 89 05 89 05 89 05 89 05 01 00'));
-      // 바탕쪽: 문단 목록(문단 수, 속성, 글 폭, 글 높이)과 그 문단들. 양쪽 바탕쪽만 쓴다 (목록의 차례가 적용 쪽을 정한다)
-      const mp = (s.masterPages || []).find((x) => x.type === 'both');
-      const mBlocks = mp ? unwrapBoxes(flattenContent((mp.content || []) as any)) : [];
-      if (mBlocks.length) {
+      // 바탕쪽: 문단 목록(문단 수, 속성, 글 폭, 글 높이)과 그 문단들
+      for (const { blocks: mBlocks } of masters) {
         const pgH = pg.landscape ? Math.min(pg.width, pg.height) : pg.height;
         const bodyH = mmToHwp(pgH - pg.marginTop - pg.marginBottom - pg.marginHeader - pg.marginFooter);
         w.rec(TAG.LIST_HEADER, lv + 1, new Buf().i32(mBlocks.length).u32(0).u32(this.bodyW).u32(bodyH).zeros(18).out());
@@ -1409,12 +1415,15 @@ export async function writeHwp(doc: KDocument, opts: { pageCount?: number } = {}
       const id = byDigest.get(digest(src));
       if (id != null && !srcOf.has(id)) srcOf.set(id, src);
     }
-    for (const ob of base.bins) {
+    // 그림 개체가 가리키는 번호는 레코드의 차례(1부터)이고, 레코드에 적힌 번호(ob.id)는 BinData 저장소의 파일 이름이다 (둘이 다른 문서가 있다)
+    for (let i = 0; i < base.bins.length; i++) {
+      const ob = base.bins[i];
+      const ord = i + 1;
       maxBin = Math.max(maxBin, ob.id);
-      const src = srcOf.get(ob.id);
+      const src = srcOf.get(ord);
       const img = src ? await prepareImage(src) : null;
-      if (src && img) images.set(src, { binId: ob.id, w: img.width, h: img.height });
-      const raw = hb?.binRaw?.[String(ob.id)];
+      if (src && img) images.set(src, { binId: ord, w: img.width, h: img.height });
+      const raw = hb?.binRaw?.[String(ord)];
       const bytes = (raw ? dataUrlToBytes(raw)?.bytes : null) || img?.bytes || PLACEHOLDER_PNG;
       reg.bins.push({ id: ob.id, ext: ob.ext || (img ? (img.ext === 'jpeg' ? 'jpg' : img.ext) : 'png'), bytes });
     }
@@ -1428,7 +1437,7 @@ export async function writeHwp(doc: KDocument, opts: { pageCount?: number } = {}
     }
     const id = ++maxBin;
     reg.bins.push({ id, ext: img.ext === 'jpeg' ? 'jpg' : img.ext, bytes: img.bytes });
-    images.set(src, { binId: id, w: img.width, h: img.height });
+    images.set(src, { binId: reg.bins.length, w: img.width, h: img.height });
   }
 
   const body = new BodyWriter(reg, doc, images, bodyW);

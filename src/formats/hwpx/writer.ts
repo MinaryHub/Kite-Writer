@@ -1047,7 +1047,7 @@ function headerXml(reg: Registry, pageNumChar: number | null = null, secCnt = 1)
       const margin = (k: number) => `<hh:margin>${m('intent', p.textIndent, k)}${m('left', p.indentLeft, k)}${m('right', p.indentRight, k)}${m('prev', p.spaceBefore, k)}${m('next', p.spaceAfter, k)}</hh:margin>`;
       const spacing = `<hh:lineSpacing type="${lsType}" value="${lsVal}" unit="HWPUNIT"/>`;
       return (
-        `<hh:paraPr id="${reg.paraBase + i}" tabPrIDRef="${reg.tab(p.tabs)}" condense="0" fontLineHeight="0" snapToGrid="1" suppressLineNumbers="0" checked="0">` +
+        `<hh:paraPr id="${reg.paraBase + i}" tabPrIDRef="${reg.tab(p.tabs)}" condense="${p.condense || 0}" fontLineHeight="0" snapToGrid="1" suppressLineNumbers="0" checked="0">` +
         `<hh:align horizontal="${hwpAlign(p.align)}" vertical="BASELINE"/><hh:heading type="NONE" idRef="0" level="0"/>` +
         `<hh:breakSetting breakLatinWord="KEEP_WORD" breakNonLatinWord="${p.breakChar ? 'KEEP_WORD' : 'BREAK_WORD'}" widowOrphan="0" keepWithNext="0" keepLines="0" pageBreakBefore="0" lineWrap="BREAK"/>` +
         `<hh:autoSpacing eAsianEng="0" eAsianNum="0"/>` +

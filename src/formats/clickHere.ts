@@ -31,7 +31,7 @@ type JNodeLite = { type: string; text?: string; marks?: JMarkLite[] };
 
 /**
  * 읽을 때: 누름틀 시작 뒤에 쌓인 글에 누름틀 표시를 단다. parts: [글 목록, 시작 자리] (여러 문단에 걸친 누름틀은 여럿).
- * 글이 없으면(빈 누름틀) 마지막 목록 끝에 안내문을 자리 표시로 넣는다. emptyMarks: 그 안내문의 글자 모양 표시
+ * 글도 개체(그림·도형·수식)도 없으면(빈 누름틀) 마지막 목록 끝에 안내문을 자리 표시로 넣는다. emptyMarks: 그 안내문의 글자 모양 표시
  */
 export function applyClickHere(parts: [JNodeLite[], number][], f: { guide: string; memo: string; name: string }, emptyMarks: JMarkLite[]) {
   const attrs = { guide: f.guide.slice(0, 500), memo: f.memo.slice(0, 500), name: f.name.slice(0, 100) };
@@ -39,6 +39,8 @@ export function applyClickHere(parts: [JNodeLite[], number][], f: { guide: strin
   for (const [inline, start] of parts)
     for (let k = Math.max(0, start); k < inline.length; k++) {
       const n = inline[k];
+      // 그림·도형·수식이 든 누름틀은 빈 누름틀이 아니다 (공문 양식의 로고 칸: 누름틀 안에 그림만 있다 — 한글은 안내문을 보이지 않는다)
+      if (n.type === 'image' || n.type === 'shape' || n.type === 'math') any = true;
       if (n.type !== 'text' || !n.text) continue;
       n.marks = [...(n.marks || []).filter((m) => m.type !== 'clickHere'), { type: 'clickHere', attrs: { ...attrs, empty: false } }];
       any = true;

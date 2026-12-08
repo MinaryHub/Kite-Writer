@@ -247,6 +247,35 @@ function buildDecos(doc: PMNode, breaks: PageBreakInfo[]): DecorationSet {
   return decorationSet(doc, decos);
 }
 
+/**
+ * 블록의 위(또는 아래) 끝에서 서로 겹치는(margin collapse) 바깥 여백들: 블록 자신의 것과, 테두리·안 여백 없이 맞닿은 첫(마지막) 자식으로
+ * 이어지는 것 (표를 감싼 상자 안의 표: 표의 위 바깥 여백은 감싼 상자를 지나 앞 블록의 여백과 겹친다)
+ */
+function edgeMargins(el: Element, side: 'Top' | 'Bottom'): number[] {
+  const out: number[] = [];
+  let e: Element | null = el;
+  for (let d = 0; e && d < 6; d++) {
+    const cs = getComputedStyle(e);
+    if (cs.display === 'none') break;
+    const m = parseFloat(side === 'Top' ? cs.marginTop : cs.marginBottom) || 0;
+    if (m) out.push(m);
+    const edge = (parseFloat(side === 'Top' ? cs.borderTopWidth : cs.borderBottomWidth) || 0) + (parseFloat(side === 'Top' ? cs.paddingTop : cs.paddingBottom) || 0);
+    // 자식의 여백이 밖으로 이어지지 않는 상자: 테두리·안 여백이 있거나, 블록이 아니거나, 새 배치 문맥
+    if (edge > 0 || cs.display !== 'block' || cs.overflow !== 'visible' || cs.float !== 'none' || (cs.position !== 'static' && cs.position !== 'relative')) break;
+    // 높이가 정해진 상자는 아래쪽 자식 여백이 이어지지 않는다 (계산값으로는 구별이 안 되어, 인라인 높이만 본다)
+    if (side === 'Bottom' && (e as HTMLElement).style?.height) break;
+    e = side === 'Top' ? e.firstElementChild : e.lastElementChild;
+    // 흐름 밖의 것(쪽 나누기 공간·숨긴 것·떠 있는 손잡이 등)은 건너뛴다
+    const skip = (x: Element) => {
+      if (x.classList.contains('pg-spacer')) return true;
+      const xs = getComputedStyle(x);
+      return xs.display === 'none' || xs.position === 'absolute' || xs.position === 'fixed';
+    };
+    while (e && skip(e)) e = side === 'Top' ? e.nextElementSibling : e.previousElementSibling;
+  }
+  return out;
+}
+
 /** 칸 안 말단 블록 하나가 한글에서 다음 쪽으로 넘어간 자리: block 은 블록째(그 줄 자리 px), lines 는 줄 번호와 그 줄 자리 */
 interface HwpLeafBreak {
   block: number | null;
@@ -574,6 +603,8 @@ function computeLayout(
   let curTable = -1;
   /** 지금 배치하는 표가 한글 배치를 따르는 중인가 (칸을 나누는 자리도 한글이 나눈 자리로) */
   let fixedTable = false;
+  /** 지금 배치하는 표를 한글이 적어 둔 자리(hwpTop)에 맞춰 놓았는가 */
+  let hwpPlaced = false;
   /** 지금 배치하는 (한글 배치를 따르는) 표의 위·아래 바깥 여백(px): 한글은 표가 이어지는 쪽에서도 본문 맨 위에서 그만큼 띄운다 */
   let omT = 0;
   let omB = 0;
@@ -671,7 +702,29 @@ function computeLayout(
    * 단위를 h 만큼 옮긴다: 블록·줄 앞에 공간을 끼운다 (음수면 끌어올린다). 다른 단으로 가는 문단 안 줄은 공간으로는 옮길 수 없으므로
    * 그 줄부터 문단 끝까지를 제자리에서 옮겨 그리고(seg), 문단이 끝난 뒤에 그만큼의 공간을 끼운다 (endPara)
    */
-  const moveBy = (h: number, pos: number, kind: PageBreakInfo['kind'], newCol: number) => {
+  /** 공간을 끼운 블록들 (같은 블록에 또 끼워도 여백은 한 번만 갈라진다) */
+  const parted = new Set<number>();
+  /**
+   * 블록 앞에 공간을 끼우면, 자연 배치에서 겹치던(margin collapse) 앞 블록의 아래 바깥 여백과 이 블록의 위 바깥 여백이 따로 선다:
+   * 그만큼 블록이 셈보다 더 내려간다 (d088: 쪽을 넘긴 표 — 앞 표의 아래 바깥 여백과 이 표의 위 바깥 여백이 겹쳐 있다가 갈라져
+   * 3.3px 아래에 그려졌고, 그 어긋남이 표 안에서 쪽을 넘기는 줄의 자리까지 이어졌다). 그 거리(px)
+   */
+  const partLoss = (pos: number): number => {
+    if (parted.has(pos)) return 0;
+    parted.add(pos);
+    const el = nodeDom(pos);
+    if (!(el instanceof HTMLElement)) return 0;
+    let prev = el.previousElementSibling;
+    while (prev && (prev.classList.contains('pg-spacer') || getComputedStyle(prev).display === 'none')) prev = prev.previousElementSibling;
+    if (!prev) return 0;
+    const a = edgeMargins(prev, 'Bottom');
+    const b = edgeMargins(el, 'Top');
+    if (!a.length || !b.length) return 0;
+    const col = (l: number[]) => Math.max(0, ...l) + Math.min(0, ...l);
+    const loss = r2(col(a) + col(b) - col([...a, ...b]));
+    return loss > 0 && loss < 100 ? loss : 0;
+  };
+  const moveBy = (h: number, pos: number, kind: PageBreakInfo['kind'], newCol: number): number => {
     const para = curPara;
     if (kind === 'line' && para && (para.rel || newCol !== para.startCol || h < 0)) {
       para.rel = true;
@@ -680,8 +733,16 @@ function computeLayout(
       const seg: PageBreakInfo = { pos, end: para.end, kind: 'seg', height: r2(para.dy), dx: r2((cols ? cols.x[newCol] : 0) - (cols ? cols.x[para.startCol] : 0)) };
       breaks.push(seg);
       para.seg = seg;
-    } else if (Math.abs(h) > 0.004) breaks.push({ pos, height: h, kind });
+    } else if (Math.abs(h) > 0.004) {
+      breaks.push({ pos, height: h, kind });
+      if (kind === 'block' && h > 0) {
+        const loss = partLoss(pos);
+        shift += h + loss;
+        return loss;
+      }
+    }
     shift += h;
+    return 0;
   };
   const endPara = (after: number) => {
     const p = curPara;
@@ -714,6 +775,14 @@ function computeLayout(
     docPos: number,
     /** 아래 끝이 본문을 넘어도 넘기지 않는다 (글은 다 들어간 한글 표 줄) */
     soft = false,
+    /**
+     * 글자를 위로 올려 그린 문단(hwpMetrics 의 자연 배치: 줄 간격의 여백을 글자 아래에 두려고 반만큼 올린다)의 그 높이(px).
+     * 잰 위쪽(top)은 올라간 자리라, 다음 쪽·단으로 넘길 때 그대로 맨 위에 맞추면 글자가 그만큼 낮게 놓인다
+     * (첫 쪽 맨 위 문단은 올라간 채 그려지므로 한글과 같다). 넘길 때 이만큼 더 올려 어느 쪽에서나 같은 자리에 오게 한다.
+     * 넘치는지도 글자의 아래 끝(잰 아래 − lift)으로 따진다: 한글은 줄의 글자 높이만 본문에 들어가면 그 줄을 놓고,
+     * 글자 아래의 줄 간격은 본문 밖으로 나가도 둔다 (쪽 끝 줄의 vertpos + vertsize ≤ 본문 높이 < + spacing)
+     */
+    lift = 0,
   ) => {
     if (!isFinite(top) || !isFinite(bottom)) return;
     top += shift;
@@ -740,26 +809,26 @@ function computeLayout(
     if (!cols) normalize(top);
     const pageTop = T(page);
     const colTop = pageTop + zTop();
-    const overflow = (!soft && bottom > limitFor(fnH) + 0.5) || top > pageTop + CHof(page);
+    const overflow = (!soft && bottom - lift > limitFor(fnH) + 0.5) || top > pageTop + CHof(page);
     if (!forceNext && !softNext && (forceCol || overflow) && mayCol) {
       if (forceCol || top > colTop + 0.5) {
         const pos = getPos();
         if (pos != null) {
-          const h = r2(colTop - top);
-          moveBy(h, pos, kind, col + 1);
-          top += h;
-          bottom += h;
+          const h = r2(colTop - lift - top);
+          const loss = moveBy(h, pos, kind, col + 1);
+          top += h + loss;
+          bottom += h + loss;
           col++;
         }
       }
     } else if ((forceNext || softNext || forceCol || overflow) && (forceNext || forceCol || top > pageTop + 0.5)) {
       const pos = getPos();
       if (pos != null) {
-        const h = Math.round((T(page + 1) - top) * 100) / 100;
+        const h = Math.round((T(page + 1) - lift - top) * 100) / 100;
         if (h > 0) {
-          moveBy(h, pos, kind, 0);
-          top += h;
-          bottom += h;
+          const loss = moveBy(h, pos, kind, 0);
+          top += h + loss;
+          bottom += h + loss;
         }
         page++;
         fnUsed = 0;
@@ -1017,6 +1086,9 @@ function computeLayout(
     const r = el.getBoundingClientRect();
     const top = rel(r.top);
     const bottom = rel(r.bottom);
+    // 자연 배치 문단은 글자를 줄 간격 여백의 반만큼 올려 그린다 (hwpMetrics 가 단 translateY): place 의 lift
+    const tf = /translateY\((-?[\d.]+)pt\)/.exec(el.style.transform || '');
+    const lift = tf ? Math.max(0, (-parseFloat(tf[1]) * 96) / 72) : 0;
     const fns = collectFootnotes(el, pos);
     const fnTotal = fns.reduce((a, f) => a + f.h, 0);
     /** 쪽 나눔 규칙 (Word 문서): w 외톨이줄 방지, n 다음 문단과 함께, l 문단을 나누지 않음. 다단에서는 따지지 않는다 */
@@ -1029,22 +1101,27 @@ function computeLayout(
     const p = cols ? page : pageAtY(sTop + 0.5, page);
     const fnUsedHere = p === page ? fnUsed : 0;
     const limit = T(p) + CHof(p) - fnUsedHere - (fnTotal > 0 && fnUsedHere === 0 ? FN_SEP : 0) - fnTotal;
-    if (forceNext || forceCol || sBottom <= limit + 0.5) {
-      place(top, bottom, fnTotal, () => pos, 'block', pos);
+    if (forceNext || forceCol || sBottom - lift <= limit + 0.5) {
+      place(top, bottom, fnTotal, () => pos, 'block', pos, false, lift);
       pushFootnotes(fns);
       return;
     }
     const lines = getLines(el);
     if (lines.length < 2) {
-      place(top, bottom, fnTotal, () => pos, 'block', pos);
+      place(top, bottom, fnTotal, () => pos, 'block', pos, false, lift);
       pushFootnotes(fns);
       return;
     }
     const n = lines.length;
+    // 줄 사이의 경계. 자연 배치 문단(lift)의 줄 높이가 고르면 줄 상자의 경계를 그대로 쓴다: 글자 사각형 사이의 가운데로
+    // 어림하면 글꼴의 위·아래 치우침만큼 경계가 내려가, 쪽 끝에 들어갈 한 줄이 한글보다 먼저 넘어간다
+    const pitch = (bottom - top) / n;
+    const evenLines = lift > 0 && lines.every((l, i) => i === 0 || Math.abs(l.top - lines[i - 1].top - pitch) < 0.75);
+    const edge = (i: number) => (evenLines ? top + pitch * (i + 1) : (lines[i].bottom + lines[i + 1].top) / 2);
     // 외톨이줄 방지·문단 보호: 쪽 끝에 한 줄만 남거나 다음 쪽으로 한 줄만 넘어가지 않게, 나눌 줄을 앞당긴다 (0 이면 문단째 넘긴다)
     let breakAt = -1;
     if (keep.includes('w') || keep.includes('l')) {
-      const unitBottom = (i: number) => (i === n - 1 ? bottom : (lines[i].bottom + lines[i + 1].top) / 2) + shift;
+      const unitBottom = (i: number) => (i === n - 1 ? bottom : edge(i)) + shift - lift;
       let fit = 0;
       while (fit < n && unitBottom(fit) <= limit + 0.5) fit++;
       if (fit < n) {
@@ -1057,18 +1134,18 @@ function computeLayout(
     }
     curPara = { end: pos + node.nodeSize - 1, startCol: col, rel: false, dy: 0, seg: null };
     for (let i = 0; i < n; i++) {
-      const uTop = i === 0 ? top : (lines[i - 1].bottom + lines[i].top) / 2;
-      const uBottom = i === n - 1 ? bottom : (lines[i].bottom + lines[i + 1].top) / 2;
+      const uTop = i === 0 ? top : edge(i - 1);
+      const uBottom = i === n - 1 ? bottom : edge(i);
       const lineFns = fns.filter((f) => f.top >= uTop - 1 && f.top < uBottom);
       const fnH = lineFns.reduce((a, f) => a + f.h, 0);
       if (i === breakAt) forceNext = true;
       if (i === 0) {
-        place(uTop, uBottom, fnH, () => pos, 'block', pos);
+        place(uTop, uBottom, fnH, () => pos, 'block', pos, false, lift);
         // 문단 상자는 첫 줄이 놓인 단에 선다
         curPara.startCol = col;
       } else {
         const line = lines[i];
-        place(uTop, uBottom, fnH, () => posAtLineStart(el, line, pos, pos + node.nodeSize), 'line', pos);
+        place(uTop, uBottom, fnH, () => posAtLineStart(el, line, pos, pos + node.nodeSize), 'line', pos, false, lift);
       }
       pushFootnotes(lineFns);
     }
@@ -1138,6 +1215,43 @@ function computeLayout(
     return out;
   };
 
+  /**
+   * 한글 문서의 안쪽 표 줄에서 이 쪽에 남는 내용이 있는가: 어느 칸이든(여러 줄을 합친 칸 제외) 첫 줄의 글이 lim(편집기 좌표, 밀림 포함.
+   * 이 줄이 끝날 수 있는 자리)에서 칸의 아래 안 여백만큼 위까지에 들면 그 줄은 쪽에 걸쳐 나뉜다. 줄을 쪼개지 않는 표(셀 단위로 나눔)는 늘 false.
+   * cs: 이 줄 앞에서 이미 끼운 공간
+   */
+  const rowStartsHere = (nrow: PMNode, nrowPos: number, cs: number, lim: number, cellOnly: boolean, d: number): boolean => {
+    if (cellOnly) return false;
+    let any = false;
+    nrow.forEach((ncell, coff) => {
+      if (any || (ncell.attrs.rowspan || 1) > 1) return;
+      const cp = nrowPos + 1 + coff;
+      const cEl = nodeDom(cp) as HTMLElement | null;
+      if (!(cEl instanceof HTMLElement)) return;
+      const st = getComputedStyle(cEl);
+      const cLim = lim - pxOf(st.paddingBottom) - pxOf(st.borderBottomWidth) / 2;
+      const first = collectLeaves(ncell, cp + 1)[0];
+      if (!first) return;
+      const el = nodeDom(first.pos) as HTMLElement | null;
+      if (!(el instanceof HTMLElement)) return;
+      if (first.node.type.name === 'table') {
+        // 칸이 표로 시작하면: 그 표가 다 들어가거나, 나눌 수 있는 표의 첫 줄이 (다 들어가거나 나뉘어) 이 쪽에서 시작해야 한다
+        if (rel(el.getBoundingClientRect().bottom) + shift + cs <= cLim + 0.5) any = true;
+        else if (d < 6 && first.node.attrs.hwpSplit !== 'none' && first.node.attrs.inline !== true && first.node.childCount) {
+          const om = first.node.attrs.outMargin as number[] | null;
+          const tLim = cLim - (Array.isArray(om) && om[3] > 0 && om[3] < 200 ? om[3] : 0);
+          const r0 = nodeDom(first.pos + 1) as HTMLElement | null;
+          if (r0 instanceof HTMLElement && rel(r0.getBoundingClientRect().bottom) + shift + cs <= tLim + 0.5) any = true;
+          else any = rowStartsHere(first.node.child(0), first.pos + 1, cs, tLim, first.node.attrs.hwpSplit === 'cell', d + 1);
+        }
+        return;
+      }
+      const ls = first.node.isTextblock ? getLines(el) : [];
+      if ((ls.length ? ls[0].bottom : rel(el.getBoundingClientRect().bottom)) + shift + cs <= cLim + 0.5) any = true;
+    });
+    return any;
+  };
+
   /** 한 쪽보다 긴 표 줄: 각 셀의 내용을 같은 쪽 경계에서 따로 나눈다 */
   const splitRow = (rowNode: PMNode, rowPos: number, uTop: number, uBottom: number) => {
     const startTop = uTop + shift;
@@ -1185,24 +1299,32 @@ function computeLayout(
     let cellHw = null as ReturnType<typeof hwpCellBreaks>;
     let padBottom = 0;
     let firstCut = null as number | null;
+    /** 바깥 줄 칸의 위아래 안 여백 합 (한글 배치를 따르는 줄에서 처음 잰 칸의 것, 못 쟀으면 -1) */
+    let rowPad = -1;
     /**
      * 칸 하나의 내용을 쪽 경계에서 나눈다: 문단은 줄 사이에서, 그 밖의 블록은 통째로 다음 쪽으로.
      * 쪽 경계에 걸친 안쪽 표는 줄마다, 그 줄의 칸마다 따로 나눈다 (Word 처럼 안쪽 표의 줄도 쪽에 걸쳐 나뉜다).
      * cs0: 이 칸 앞에서 이미 끼운 공간, pc0: 칸이 시작하는 쪽. 끝난 뒤의 끼운 공간·쪽·내용 아래 끝을 돌려준다
      */
-    const walkCell = (cell: PMNode, cellPos: number, cs0: number, pc0: number, depth: number): { cs: number; pc: number; last: number } => {
+    const walkCell = (cell: PMNode, cellPos: number, cs0: number, pc0: number, depth: number, edgeT = fixedTable ? omT : 0, edgeB = fixedTable ? omB : 0): { cs: number; pc: number; last: number } => {
       let cs = cs0;
       let pc = pc0;
       let last = -Infinity;
       const leaves = collectLeaves(cell, cellPos + 1);
       // 한글 배치를 따르는 표(바깥 줄의 칸): 한글이 칸을 나눈 자리에서 나누고, 넘긴 줄은 다음 쪽의 한글 자리(칸 위 여백 + 줄 자리)에 놓는다
       const hw = fixedTable && depth === 0 ? hwpCellBreaks(leaves) : null;
-      const cellEl = hw ? (nodeDom(cellPos) as HTMLElement | null) : null;
+      const cellEl = fixedTable ? (nodeDom(cellPos) as HTMLElement | null) : null;
       const cst = cellEl instanceof HTMLElement ? getComputedStyle(cellEl) : null;
       const padTop = cst ? pxOf(cst.paddingTop) + pxOf(cst.borderTopWidth) / 2 : 0;
+      const padBot = cst ? pxOf(cst.paddingBottom) + pxOf(cst.borderBottomWidth) / 2 : 0;
+      // 한글 문서의 표: 이어지는 쪽에서 이 칸의 글은 본문 맨 위에서 '표의 위 바깥 여백 + 칸의 위 안 여백'(안쪽 표면 바깥 칸·표의 것까지
+      // 모두)만큼 내려와 시작하고, 쪽 끝에서도 그만큼 위에서 끝난다 (d036 7쪽: 안쪽 표의 첫 줄이 본문 맨 위에서 7.2px. 한글 PDF 로 확인)
+      const ctT = fixedTable ? edgeT + padTop : 0;
+      const ctB = fixedTable ? edgeB + padBot : 0;
       if (depth === 0) {
         cellHw = hw;
-        padBottom = cst ? pxOf(cst.paddingBottom) + pxOf(cst.borderBottomWidth) / 2 : 0;
+        padBottom = hw && cst ? padBot : 0;
+        if (hw && cst && rowPad < 0) rowPad = padTop + padBottom;
         firstCut = null;
       }
       for (let k = 0; k < leaves.length; k++) {
@@ -1265,21 +1387,56 @@ function computeLayout(
         }
         const sT = top + shift + cs;
         pc = pageAtY(sT + 0.5, pc);
-        if (lf.node.type.name === 'table' && depth < 6 && bottom + shift + cs > T(pc) + CHof(pc) + 0.5) {
-          // 안쪽 표: 줄마다 그 줄의 칸들을 같은 출발점에서 따로 나누고, 가장 많이 밀린 칸만큼 다음 줄을 민다
+        const isTable = lf.node.type.name === 'table';
+        // 한글은 나누지 않는 표(나누지 않음·글자처럼 취급)를 쪽에 걸치게 두지 않고 통째로 넘긴다 (한 쪽보다 길면 어쩔 수 없이 나눈다)
+        const whole = fixedTable && isTable && (lf.node.attrs.hwpSplit === 'none' || lf.node.attrs.inline === true) && bottom - top <= CHof(pc + 1) - ctT - ctB;
+        if (isTable && !whole && depth < 6 && bottom + shift + cs > T(pc) + CHof(pc) - ctB + 0.5) {
+          // 안쪽 표: 줄마다 그 줄의 칸들을 같은 출발점에서 따로 나누고, 그 줄이 늘어난 만큼 다음 줄을 민다
           let rowCs = cs;
           let rowPc = pc;
+          const nOm = fixedTable ? (lf.node.attrs.outMargin as number[] | null) : null;
+          // 이어지는 쪽에서 안쪽 표의 줄이 시작하는·끝나는 자리: 이 칸의 글 자리에서 안쪽 표의 바깥 여백만큼 더 안쪽
+          const nT = fixedTable ? ctT + contOmT(lf.node) : 0;
+          const nB = fixedTable ? ctB + (Array.isArray(nOm) && nOm[3] > 0 && nOm[3] < 200 ? nOm[3] : 0) : 0;
           lf.node.forEach((nrow, roff) => {
             const nrowPos = lf.pos + 1 + roff;
+            const nrowEl = fixedTable ? (nodeDom(nrowPos) as HTMLElement | null) : null;
+            if (nrowEl instanceof HTMLElement) {
+              // 한글 문서: 이 쪽에 한 줄도 남지 못하는 줄은 칸마다 따로 밀지 않고 줄째 다음 쪽으로 넘긴다 (칸 안의 세로 정렬이 그대로 남는다)
+              const nr = nrowEl.getBoundingClientRect();
+              const rTop = rel(nr.top) + shift + rowCs;
+              rowPc = pageAtY(rTop + 0.5, rowPc);
+              const rLim = T(rowPc) + CHof(rowPc) - nB;
+              if (rel(nr.bottom) + shift + rowCs > rLim + 0.5 && rTop > T(rowPc) + (tableHead?.h || 0) + nT + 0.5 && !rowStartsHere(nrow, nrowPos, rowCs, rLim, lf.node.attrs.hwpSplit === 'cell', 0)) {
+                const h = r2(T(rowPc + 1) + (tableHead?.h || 0) + nT - rTop);
+                if (h > 0) {
+                  breaks.push({ pos: nrowPos, height: h, kind: 'row', ...headFor(rowPc + 1) });
+                  noteCut(rowPc, rTop - T(rowPc));
+                  rowCs += h;
+                  rowPc++;
+                }
+              }
+            }
             let maxCs = rowCs;
             let maxPc = rowPc;
+            // 줄이 실제로 늘어나는 만큼: 칸마다 '내용 높이 + 끼운 공간'이 칸의 자연 높이를 넘는 몫 가운데 가장 큰 것. 가장 많이 밀린
+            // 칸의 공간을 그대로 더하면, 그 칸이 줄에서 가장 긴 칸이 아닐 때 줄이 실제보다 길다고 보게 된다 (뒤 내용의 자리가 어긋난다)
+            let grow = 0;
+            let exact = fixedTable;
             nrow.forEach((ncell, coff) => {
-              const w = walkCell(ncell, nrowPos + 1 + coff, rowCs, rowPc, depth + 1);
+              const ncellPos = nrowPos + 1 + coff;
+              const w = walkCell(ncell, ncellPos, rowCs, rowPc, depth + 1, nT, nB);
               maxCs = Math.max(maxCs, w.cs);
               maxPc = Math.max(maxPc, w.pc);
               last = Math.max(last, w.last);
+              if (exact && w.cs > rowCs) {
+                const cEl = nodeDom(ncellPos) as HTMLElement | null;
+                const ch = cellContentHeight(cEl);
+                if (ch == null || !(cEl instanceof HTMLElement)) exact = false;
+                else grow = Math.max(grow, ch + (w.cs - rowCs) - (rel(cEl.getBoundingClientRect().bottom) - rel(cEl.getBoundingClientRect().top)));
+              }
             });
-            rowCs = maxCs;
+            rowCs = exact ? Math.min(maxCs, rowCs + Math.max(0, grow)) : maxCs;
             rowPc = maxPc;
           });
           cs = rowCs;
@@ -1287,17 +1444,19 @@ function computeLayout(
           last = Math.max(last, bottom + cs);
           continue;
         }
-        if (bottom + shift + cs > T(pc) + CHof(pc) + 0.5) {
-          const lines = lf.node.isTextblock ? getLines(el) : [];
+        const lines = lf.node.isTextblock ? getLines(el) : [];
+        // 한글 문서: 글이 들어가면 그 줄은 그 쪽에 남는다 (마지막 줄 아래의 줄 간격·문단 아래 간격은 넘쳐도 된다)
+        const inkBottom = fixedTable && lines.length ? lines[lines.length - 1].bottom : bottom;
+        if (inkBottom + shift + cs > T(pc) + CHof(pc) - ctB + 0.5) {
           if (lines.length >= 2) {
             for (let li = 0; li < lines.length; li++) {
               const lt = (li === 0 ? top : (lines[li - 1].bottom + lines[li].top) / 2) + shift + cs;
-              const lb = (li === lines.length - 1 ? bottom : (lines[li].bottom + lines[li + 1].top) / 2) + shift + cs;
+              const lb = (fixedTable ? lines[li].bottom : li === lines.length - 1 ? bottom : (lines[li].bottom + lines[li + 1].top) / 2) + shift + cs;
               pc = pageAtY(lt + 0.5, pc);
-              if (lb > T(pc) + CHof(pc) + 0.5 && lt > T(pc) + 0.5) {
+              if (lb > T(pc) + CHof(pc) - ctB + 0.5 && lt > T(pc) + ctT + 0.5) {
                 const p = li === 0 ? lf.pos : posAtLineStart(el, lines[li], lf.pos, lf.pos + lf.node.nodeSize);
                 if (p != null) {
-                  const h = Math.round((T(pc + 1) - lt + (tableHead?.h || 0)) * 100) / 100;
+                  const h = Math.round((T(pc + 1) + ctT - lt + (tableHead?.h || 0)) * 100) / 100;
                   breaks.push({ pos: p, height: h, kind: li === 0 ? 'block' : 'line', ...headFor(pc + 1) });
                   noteCut(pc, lt - T(pc));
                   cs += h;
@@ -1305,8 +1464,8 @@ function computeLayout(
                 }
               }
             }
-          } else if (sT > T(pc) + 0.5) {
-            const h = Math.round((T(pc + 1) - sT + (tableHead?.h || 0)) * 100) / 100;
+          } else if (sT > T(pc) + ctT + 0.5) {
+            const h = Math.round((T(pc + 1) + ctT - sT + (tableHead?.h || 0)) * 100) / 100;
             breaks.push({ pos: lf.pos, height: h, kind: 'block', ...headFor(pc + 1) });
             noteCut(pc, sT - T(pc));
             cs += h;
@@ -1341,7 +1500,28 @@ function computeLayout(
         if (Array.isArray(vs)) for (let i = 1; i < vs.length; i++) if (vs[i][0] <= vs[i - 1][0]) jumped = true;
         return !jumped;
       });
-      const slack = jumped ? minSlack / (cutRef.size + 1) : minSlack;
+      // 문단 사이에서 넘긴 칸(다음 쪽 첫 문단의 줄 자리가 0 으로 되돌아간다: d088 7쪽)도 한글이 나눠 둔 줄이다
+      if (!jumped && fixedTable) rowNode.forEach((cell) => {
+        if (!jumped && hwpCellBreaks(collectLeaves(cell, 0))?.any) jumped = true;
+      });
+      let slack = jumped ? minSlack / (cutRef.size + 1) : minSlack;
+      if (jumped && fixedTable && minH > 0) {
+        // 한글의 셈 (PDF 의 표 선 자리로 확인): 적힌 줄 높이 = 앞 조각들의 높이(쪽 끝까지) + 마지막 조각의 내용 높이.
+        // 조각마다 칸의 위아래 안 여백이 다시 들므로, 마지막 조각의 높이 = 적힌 높이 - 앞 조각들 + 넘어간 쪽 수 × 안 여백
+        const padV = rowPad >= 0 ? rowPad : Math.max(0, minH - (+rowNode.attrs.height || minH));
+        let p = startPage;
+        let yS = startTop;
+        let rest = minH;
+        let n = 0;
+        while (p < MAX_PAGES - 1 && rest > T(p) + CHof(p) - omB - yS + 0.5) {
+          rest -= Math.max(0, T(p) + CHof(p) - omB - yS);
+          p++;
+          n++;
+          yS = T(p) + (tableHead?.h || 0) + omT;
+        }
+        const s = yS + rest + n * padV - (rowBottom + shift);
+        if (n > 0 && s > -1.5 && s < minSlack + 1.5) slack = Math.max(0, s);
+      }
       rowBottom += slack;
       for (const ref of cutRef.values()) if (ref.cut) ref.cut.y += slack;
     }
@@ -1420,11 +1600,12 @@ function computeLayout(
    * 한글 문서의 표 줄에서 글(줄마다 글자 높이까지)과 적힌 줄 높이가 limit(편집기 좌표, 밀림 포함) 안에 드는가. 마지막 줄 아래의
    * 줄 간격·문단 아래 간격·칸 아래 여백은 세지 않는다. 한글의 줄 정보가 없는 글이 있으면 false
    */
-  const rowInkFits = (rowNode: PMNode, rowPos: number, uTop: number, limit: number): boolean => {
+  const rowInkFits = (rowNode: PMNode, rowPos: number, uTop: number, limit: number, anyBox = false): boolean => {
     const rowEl = nodeDom(rowPos) as HTMLElement | null;
     if (!(rowEl instanceof HTMLElement)) return false;
     const minH = parseFloat(getComputedStyle(rowEl).getPropertyValue('--row-h')) || 0;
-    if (uTop + shift + minH > limit + 0.5) return false;
+    // anyBox: 적힌 줄 높이(줄 상자)가 넘어도 글만 들어가면 된다
+    if (!anyBox && uTop + shift + minH > limit + 0.5) return false;
     let ok = true;
     let n = 0;
     rowNode.forEach((cell, off) => {
@@ -1481,10 +1662,64 @@ function computeLayout(
     const sBottom = bottom + shift;
     const p = cols ? page : pageAtY(top + shift + 0.5, page);
     const fnUsedHere = p === page ? fnUsed : 0;
+    // 한글 자리가 없는 문서(줄 정보 없이 저장된 문서)의 글자처럼 취급 표도 쪽에 걸쳐 나뉘지 않는다: 남은 자리에 들어가지 않으면
+    // 통째로 다음 쪽으로 넘기고, 쪽보다 큰 표는 그 쪽 맨 위에 놓아 아래로 넘치게 둔다 (한글 PDF 로 확인: 서식 한 쪽이 표 하나인
+    // 문서 — 본문보다 66pt 높은 표가 한 쪽에 그려지고 종이 끝에서 잘린다. 나누면 쪽이 늘어난다)
+    if (!hwpPlaced && !cols && !forceCol && node.attrs?.inline === true && fnTotal === 0 && bottom - top > CHof(p) + 0.5) {
+      if (top + shift > T(p) + 0.5) forceNext = true;
+      place(top, bottom, 0, () => pos, 'block', pos, true);
+      // 본문 아래로 나온 높이를 알린다 (인쇄·쪽 보기가 아래 여백까지 보여 준다)
+      const tp = pageAtY(top + shift + 0.5, page);
+      const ov2 = bottom + shift - (T(tp) + CHof(tp));
+      let lastPos2 = -1;
+      node.forEach((_row, offset, idx) => {
+        if (idx === node.childCount - 1) lastPos2 = pos + 1 + offset;
+      });
+      const re2 = lastPos2 >= 0 ? nodeDom(lastPos2) : null;
+      if (ov2 > 0.5 && re2 instanceof HTMLElement) {
+        const rr = re2.getBoundingClientRect();
+        breaks.push({ pos: lastPos2, height: r2(rel(rr.bottom) - rel(rr.top)), kind: 'grow', over: { page: tp, h: r2(ov2) } });
+      }
+      return;
+    }
     if (forceNext || forceCol || sBottom <= T(p) + CHof(p) - fnUsedHere - fnTotal - (fnTotal ? FN_SEP : 0) + 0.5) {
       place(top, bottom, fnTotal, () => pos, 'block', pos);
       pushFootnotes(fns);
       return;
+    }
+    // 한글이 한 줄로 놓은 표(글자처럼 취급): 쪽에 걸쳐 나뉘지 않는다. 한글 자리에 둔 채 본문 아래로 넘치게 한다 — 쪽보다 큰 표도
+    // 한글은 그 자리에 놓고 종이 끝에서 자른다 (한글 PDF 로 확인). 쪽에 들어가는 크기인데 종이 밖으로 나갈 만큼 넘치면
+    // (한글과 다른 높이로 그려진 표) 내용을 잃지 않게 아래의 여느 방식으로 나눈다
+    if (hwpPlaced && !cols) {
+      const pgG = p < pgs.length ? pgs[p] : curPg;
+      const ov = sBottom - (T(p) + CHof(p));
+      /** 본문 아래 여백의 높이 (종이 끝까지) */
+      const room = pgG.H - pgG.mt - pgG.CH - 1;
+      const inl = node.attrs?.inline === true && (bottom - top > CHof(p) + 0.5 || ov < room);
+      // 한글이 적어 둔 표 높이로는 이 쪽에 들어가는 표도 그대로 둔다: 한글은 이 표를 나누지 않았고, 화면의 표가 조금 더 높아서
+      // (표 상자에 드는 바깥 테두리 절반 등) 본문 끝을 넘은 것이다 — 쪽 맨 아래에 붙여 둔 표(공문의 결재란)가 그렇게 넘는다
+      let whole = false;
+      const tb = el.querySelector(':scope > table');
+      const hH = +node.attrs?.hwpH || 0;
+      if (!inl && tb && hH > 0 && fnTotal === 0 && ov < room) {
+        const tr = tb.getBoundingClientRect();
+        whole = rel(tr.bottom) - rel(tr.top) <= hH + Math.max(3, hH * 0.01) && rel(tr.top) + shift + hH <= T(p) + CHof(p) - fnUsedHere + 1;
+      }
+      if (inl || whole) {
+        place(top, bottom, fnTotal, () => pos, 'block', pos, true);
+        pushFootnotes(fns);
+        // 본문 아래로 나온 높이를 알린다 (인쇄·쪽 보기가 아래 여백까지 보여 준다). 줄 높이는 그대로
+        let lastPos = -1;
+        node.forEach((_row, offset, idx) => {
+          if (idx === node.childCount - 1) lastPos = pos + 1 + offset;
+        });
+        const re = lastPos >= 0 ? nodeDom(lastPos) : null;
+        if (ov > 0.5 && re instanceof HTMLElement) {
+          const rr = re.getBoundingClientRect();
+          breaks.push({ pos: lastPos, height: r2(rel(rr.bottom) - rel(rr.top)), kind: 'grow', over: { page: p, h: r2(ov) } });
+        }
+        return;
+      }
     }
     // 다단: 표는 단에 걸쳐 나누지 못한다. 한 단에 들어가는 표는 통째로 다음 단(쪽)으로 넘긴다
     if (cols && bottom - top <= CHof(p) - fnTotal - (fnTotal ? FN_SEP : 0)) {
@@ -1563,13 +1798,51 @@ function computeLayout(
         splitRow(rowNode, row.pos, uTop, uBottom);
         return;
       }
+      // '나눔' 표의 줄: 글은 모두 이 쪽에 들어가는데 적힌 줄 높이(줄 상자)만 쪽 끝을 넘는다. 한글은 줄을 쪽 끝에서 끊는다 — 첫 조각이
+      // 쪽 끝까지이고, 이을 내용이 없어 다음 쪽에는 조각을 만들지 않는다. 내용은 줄어든 조각 안에서 세로로 맞춘다
+      // (한글 PDF 로 확인: 표 높이가 쪽 끝까지로 적혀 있고 가운데 맞춤 글이 줄어든 높이의 가운데에 찍힌다)
+      if (fixedTable && hwSplit === false && node.attrs.hwpSplit === 'row' && !forceNext && !softNext && fnUsed === 0) {
+        const lim = bodyEnd - omB;
+        const cut = r2(lim - (uTop + shift));
+        const rh = rel(rr.bottom) - rel(rr.top);
+        if (uTop + shift + rh > lim + 0.5 && cut > 4 && rh - cut < 400 && !collectFootnotes(row.el, pos).length && rowInkFits(node.child(i), row.pos, uTop, lim, true)) {
+          breaks.push({ pos: row.pos, height: cut, kind: 'grow' });
+          if (i === 0) place(uTop, uBottom - (rh - cut), 0, () => pos, 'block', pos, true);
+          else place(uTop, uBottom - (rh - cut), 0, () => row.pos, 'row', row.pos, true);
+          // 줄이 줄어든 만큼 뒤 내용이 당겨진다
+          shift -= rh - cut;
+          return;
+        }
+      }
+      // 합친 칸(여러 줄에 걸친 칸)이 이 줄에서 시작하고 그 글이 이 줄 높이에 다 들어가지 않으면, 한글은 글이 들어가는 줄까지를
+      // 나누지 않는다: 남은 자리에 들어가지 않으면 그 줄들을 묶음째 다음 쪽으로 넘긴다 (d088: 둘째 표 첫 줄의 '산업기술분류' 칸은
+      // 두 줄 글이라 첫 줄 높이를 넘는다 — 첫 줄은 앞 쪽 끝에 들어가는데도 표가 통째로 다음 쪽에서 시작한다. 글이 첫 줄에 들어가는
+      // 합친 칸은 그 아래에서 나뉜다: d111 '1단계'. 모두 한글 PDF 로 확인). 한 쪽보다 큰 묶음은 여느 때처럼 줄마다
+      let placeBottom = uBottom;
+      if (fixedTable && !below) {
+        let gEnd = i;
+        node.child(i).forEach((c, coff) => {
+          const span = Math.min((c.attrs.rowspan as number) || 1, rows.length - i);
+          if (span < 2) return;
+          const need = cellContentHeight(nodeDom(row.pos + 1 + coff) as HTMLElement | null);
+          if (need == null) return;
+          // 글이 들어가는 첫 줄까지
+          let r = i;
+          while (r < i + span - 1 && rel(rows[r].el.getBoundingClientRect().bottom) - uTop < need - 0.5) r++;
+          gEnd = Math.max(gEnd, r);
+        });
+        if (gEnd > i) {
+          const gBottom = gEnd === rows.length - 1 ? bottom : rel(rows[gEnd].el.getBoundingClientRect().bottom);
+          if (gBottom - uTop <= CHof(pp) - (tableHead ? tableHead.h : 0)) placeBottom = gBottom;
+        }
+      }
       const rowFns = collectFootnotes(row.el, pos);
       const fnH = rowFns.reduce((a, f) => a + f.h, 0);
       const nb = breaks.length;
       const pg0 = page;
       const shift0 = shift;
-      if (i === 0) place(uTop, uBottom, fnH, () => pos, 'block', pos);
-      else place(uTop, uBottom, fnH, () => row.pos, 'row', row.pos);
+      if (i === 0) place(uTop, placeBottom, fnH, () => pos, 'block', pos);
+      else place(uTop, placeBottom, fnH, () => row.pos, 'row', row.pos);
       // 줄이 통째로 다음 쪽으로 넘어갔으면 앞 쪽에서는 표를 그 자리에서 닫는다 (넘긴 줄의 세로선이 빈자리까지 이어지지 않게)
       if (i > 0 && breaks.length > nb && page > pg0) {
         // 그 자리에는 앞 줄의 아래 선과 넘긴 줄의 위 선이 겹친 표 선이 있다: 덮개는 그 선 아래에서 시작한다 (한글 문서는 닫는 선을 따로 긋는다)
@@ -1737,12 +2010,38 @@ function computeLayout(
     const restart = forceNext || !!a?.hwpPage || a?.hwpSeq === 1;
     chain = intact && ((chain && a!.hwpSeq === lastSeq + 1) || restart);
     lastSeq = intact ? a!.hwpSeq : 0;
-    if (chain && typeof a!.hwpTop === 'number' && el instanceof HTMLElement) {
+    // 한글이 쪽을 넘는 표 앞 쪽에 남겨 둔 빈 문단: 새 쪽 표시 없이 (빈 문단들을 사이에 두고) 자리를 차지하는 표 뒤에 오는데, 표가 이미
+    // 다음 쪽으로 넘어가 있다. 한글에서는 표가 시작한 쪽에 있으므로(표의 문단 줄: d043·d044 평가항목 표 뒤의 빈 문단 둘) 이 쪽의
+    // 한글 자리로 끌어내리지 않고 자연 배치로 두며 쪽 기준(prevStartPage)도 바꾸지 않는다 — 끌어내리면 뒤 문단의 새 쪽 표시가 한 쪽을
+    // 더 넘긴다
+    let leftBehind = false;
+    if (chain && !a!.hwpPage && typeof a!.hwpTop === 'number' && child.isTextblock && child.content.size === 0 && prevStartPage >= 0 && page > prevStartPage) {
+      for (let k = j - 1; k >= 0; k--) {
+        const b = doc.child(k);
+        if (b.isTextblock && b.content.size === 0) continue;
+        // 빈 문단의 자리가 표가 시작한 쪽의 표 자리 안이어야 한다: 표 끝 아래의 자리면 한글도 표 뒤(끝난 쪽)에 둔 것이다 (d062: 쪽을 넘긴
+        // 표 뒤 973px 자리의 빈 문단은 표가 끝난 쪽에 있다)
+        leftBehind = b.type.name === 'table' && b.attrs?.inline !== true && typeof b.attrs?.hwpTop === 'number' && a!.hwpTop < b.attrs.hwpTop + (+b.attrs.hwpH || 0);
+        break;
+      }
+    }
+    if (leftBehind) handleChild(child, pos);
+    else if (chain && typeof a!.hwpTop === 'number' && el instanceof HTMLElement) {
       softNext = !!a!.hwpPage && page === prevStartPage;
+      // 앞 블록(문단 자리에 놓여 쪽을 넘겨 이어진 표)이 이미 다음 쪽으로 넘어와 있어도, 이 블록의 자리가 그 표의 꼬리에 덮여 있으면
+      // 한글은 그 다음 쪽에 놓은 것이다 (d036: 9쪽 위쪽에서 끝나는 표 뒤의 표가 10쪽 맨 위에 있다). 표의 끝은 한글과 조금 어긋날 수
+      // 있으므로 뚜렷이 덮일 때만 (꼬리 높이의 절반, 많아야 24px 넘게)
+      if (a!.hwpPage && !softNext && !cols && !forceNext && page > prevStartPage && lastBottom > T(page) + 1) {
+        const tail = lastBottom - T(page);
+        // 한글에서 쪽 맨 위에 놓인 블록만 (자리가 0 에 가깝다). 쪽 가운데에 놓인 블록은 한글에서도 표 꼬리 아래에 있던 것이다:
+        // Kite 의 표 꼬리가 더 길어 자리를 덮어도 꼬리 뒤에 흐르게 둔다 (d073: 다음 쪽으로 보내면 한 쪽이 늘어난다)
+        if (a!.hwpTop < 12 && T(page) + a!.hwpTop < lastBottom - Math.min(24, tail / 2)) softNext = true;
+      }
       snapTo(el, pos, a!.hwpTop, a!.hwpSeq, +a!.hwpCol || 0);
       if (child.isTextblock) handleFixedTextblock(child, pos, el);
       else if (child.type.name === 'table') {
         fixedTable = true;
+        hwpPlaced = true;
         const om = child.attrs.outMargin as number[] | null;
         omT = contOmT(child);
         omB = Array.isArray(om) && om[3] > 0 && om[3] < 200 ? om[3] : 0;
@@ -1750,6 +2049,7 @@ function computeLayout(
           handleTable(child, pos);
         } finally {
           fixedTable = false;
+          hwpPlaced = false;
           omT = 0;
           omB = 0;
         }
@@ -1780,7 +2080,9 @@ function computeLayout(
     // 쪽을 넘겼거나 통째로 다음 쪽으로 갔으면 이미 넘어온 것이므로, 기준 쪽은 줄 정보를 가진 블록이 끝난 쪽으로 둔다
     // (한글 문서의 표: 글자처럼 취급하는 표는 표가 곧 그 줄이므로 표가 시작한 쪽, 떠 있는 표는 줄이 아니므로 기준을 바꾸지 않는다)
     // 줄 정보가 없는 블록(한글이 줄 정보를 적지 않은 문단)도 기준을 바꾸지 않는다
-    if (a?.hwpSeq != null) {
+    if (leftBehind) {
+      // 쪽 기준은 그대로
+    } else if (a?.hwpSeq != null) {
       if (child.type.name === 'table') {
         if (a.inline && blockStart >= 0) prevStartPage = blockStart;
       } else if (typeof a.hwpTop === 'number') prevStartPage = page;

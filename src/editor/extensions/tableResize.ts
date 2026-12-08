@@ -216,7 +216,8 @@ function startDrag(view: EditorView, t: Target, e: MouseEvent) {
       if (Math.abs(d) < 0.5) return;
       widths[b - 1] += d;
       if (!last) widths[b] -= d;
-      setColumnWidths(view, t.tablePos, widths.map((w) => Math.max(MIN_COL, Math.round(w))));
+      // 최소 열 너비는 끈 경계의 두 열에만: 한글 표의 아주 좁은 열(합친 칸 때문에 생긴 1~8px 열)은 그대로 둔다 (모두 8px 로 올리면 표가 넓어진다)
+      setColumnWidths(view, t.tablePos, widths.map((w, i) => Math.max(i === b - 1 || (!last && i === b) ? MIN_COL : 1, Math.round(w))));
     };
     return track(update, () => {
       guide.remove();
