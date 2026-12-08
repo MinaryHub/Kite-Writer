@@ -7,6 +7,11 @@ const [url, samples, refDir, outDir, repo, ...names] = JSON.parse(process.env.CM
 const SCALE = +(process.env.CMP_SCALE || 1.1);
 const ONLY_PAGES = process.env.CMP_PAGES ? process.env.CMP_PAGES.split(',').map(Number) : null;
 const NO_PNG = !!process.env.CMP_NOPNG;
+// CMP_MISONLY=1: 그림 어긋남(ink-diff)은 재되 PNG 는 남기지 않는다 (문서가 많을 때)
+const MIS_ONLY = !!process.env.CMP_MISONLY;
+// CMP_REF_SHIFT="dx,dy"(pt): 한글 PDF 가 통째로 옮겨져 나오는 날(인쇄 환경에 따라 내용이 왼쪽·위로 약 14pt 옮겨진다)에
+// 기준 쪽을 그만큼 되돌려 놓고 견준다 (줄 자리와 그림 모두)
+const REF_SHIFT = process.env.CMP_REF_SHIFT ? process.env.CMP_REF_SHIFT.split(',').map(Number) : [0, 0];
 // 저장 왕복: CMP_SAVE=hwpx|hwp|docx|same 이면 연 문서를 앱과 같은 경로(exportDocument)로 저장해 out 에 name.<형식> 으로 남긴다
 const SAVE = process.env.CMP_SAVE || '';
 // 한글 PDF 두 개 견주기: CMP_PDF_DIR 를 주면 Kite 로 열지 않고 그 폴더의 PDF(name + CMP_PDF_EXT(없으면 문서 확장자) + '.pdf')를 견줄 쪽으로 쓴다
@@ -69,13 +74,14 @@ app.whenReady().then(async () => {
     pdfjs.GlobalWorkerOptions.workerSrc = '/node_modules/pdfjs-dist/build/pdf.worker.mjs';
     window.__b64 = (b) => { const s = atob(b); const u = new Uint8Array(s.length); for (let i = 0; i < s.length; i++) u[i] = s.charCodeAt(i); return u; };
     window.__load = async (b64) => pdfjs.getDocument({ data: __b64(b64), cMapUrl: '/pdfjs/cmaps/', cMapPacked: true, standardFontDataUrl: '/pdfjs/standard_fonts/', wasmUrl: '/pdfjs/wasm/' }).promise;
-    window.__lines = async (page) => {
+    window.__shift = ${JSON.stringify(REF_SHIFT)};
+    window.__lines = async (page, sh = [0, 0]) => {
       const vp = page.getViewport({ scale: 1 });
       const tc = await page.getTextContent();
       const rows = [];
       for (const it of tc.items) {
         if (!it.str || !it.str.trim()) continue;
-        const x = it.transform[4], y = vp.height - it.transform[5];
+        const x = it.transform[4] + sh[0], y = vp.height - it.transform[5] + sh[1];
         let r = rows.find((q) => Math.abs(q.y - y) < 2.5);
         if (!r) rows.push((r = { y, parts: [] }));
         r.parts.push([x, it.str, it.width]);
@@ -84,9 +90,9 @@ app.whenReady().then(async () => {
     };
     // CMP_CROP="x,y,w,h"(pt): 쪽의 그 부분만 크게 그린다 (CMP_SCALE 과 함께)
     window.__crop = ${JSON.stringify(process.env.CMP_CROP ? process.env.CMP_CROP.split(',').map(Number) : null)};
-    window.__canvas = async (page, scale) => {
+    window.__canvas = async (page, scale, sh = [0, 0]) => {
       const cr = window.__crop;
-      const vp = cr ? page.getViewport({ scale, offsetX: -cr[0] * scale, offsetY: -cr[1] * scale }) : page.getViewport({ scale });
+      const vp = cr ? page.getViewport({ scale, offsetX: (sh[0] - cr[0]) * scale, offsetY: (sh[1] - cr[1]) * scale }) : page.getViewport({ scale, offsetX: sh[0] * scale, offsetY: sh[1] * scale });
       const c = document.createElement('canvas'); c.width = Math.ceil(cr ? cr[2] * scale : vp.width); c.height = Math.ceil(cr ? cr[3] * scale : vp.height);
       const ctx = c.getContext('2d'); ctx.fillStyle = '#fff'; ctx.fillRect(0, 0, c.width, c.height);
       await page.render({ canvasContext: ctx, viewport: vp, canvas: c }).promise;
@@ -167,9 +173,9 @@ app.whenReady().then(async () => {
           window.__step = 'page ' + p;
           const a = p <= __ref.numPages ? await __ref.getPage(p) : null;
           const b = p <= __kite.numPages ? await __kite.getPage(p) : null;
-          const out = { ref: a ? await __lines(a) : null, kite: b ? await __lines(b) : null, png: null };
+          const out = { ref: a ? await __lines(a, __shift) : null, kite: b ? await __lines(b) : null, png: null };
           if (${wantPng}) {
-            const ca = a ? await __canvas(a, ${SCALE}) : null, cb = b ? await __canvas(b, ${SCALE}) : null;
+            const ca = a ? await __canvas(a, ${SCALE}, __shift) : null, cb = b ? await __canvas(b, ${SCALE}) : null;
             const w = Math.max(ca ? ca.width : 0, cb ? cb.width : 0), h = Math.max(ca ? ca.height : 0, cb ? cb.height : 0);
             const c = document.createElement('canvas'); c.width = w * 2 + 6; c.height = h;
             const ctx = c.getContext('2d'); ctx.fillStyle = '#c33'; ctx.fillRect(0, 0, c.width, c.height);
@@ -207,8 +213,8 @@ app.whenReady().then(async () => {
           return out;
         })()`);
         lines.ref.push(r.ref); lines.kite.push(r.kite);
-        if (r.png) fs.writeFileSync(path.join(outDir, `${name}-p${String(p).padStart(2, '0')}.png`), Buffer.from(r.png, 'base64'));
-        if (r.overlay) fs.writeFileSync(path.join(outDir, `${name}-o${String(p).padStart(2, '0')}.png`), Buffer.from(r.overlay, 'base64'));
+        if (r.png && !MIS_ONLY) fs.writeFileSync(path.join(outDir, `${name}-p${String(p).padStart(2, '0')}.png`), Buffer.from(r.png, 'base64'));
+        if (r.overlay && !MIS_ONLY) fs.writeFileSync(path.join(outDir, `${name}-o${String(p).padStart(2, '0')}.png`), Buffer.from(r.overlay, 'base64'));
         if (r.mis) (lines.mis = lines.mis || [])[p - 1] = r.mis;
       }
       fs.writeFileSync(path.join(outDir, name + '.lines.json'), JSON.stringify(lines));

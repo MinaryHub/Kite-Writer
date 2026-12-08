@@ -1,4 +1,4 @@
-import { LineSegStats, ParaLayout, applyZoneBorder, dropHwpLayout, wrapFromHw, bodyPxOf, estimateMissingLines, floatOverhang, floatTableX, gapInBox, headMark, indentByPara, isBreakBlock, jsonContentSize, markCellTrail, solveSpanRows, type LayoutState, type ObjPos, type PageGeomPx, type ParaHead } from '../hwpLayout';
+import { LineSegStats, ParaLayout, applyZoneBorder, captionInLine, lineRestarts, dropHwpLayout, wrapFromHw, bodyPxOf, estimateMissingLines, floatOverhang, floatTableX, gapInBox, headMark, indentByPara, isBreakBlock, jsonContentSize, markCellTrail, solveSpanRows, type LayoutState, type ObjPos, type PageGeomPx, type ParaHead } from '../hwpLayout';
 import { aes128EcbDecrypt } from './aes';
 import { rawParaRecs, toB64, type RawRec } from './base';
 import { attachSnaps, baseKey, digest, hfKey } from '../hwpBase';
@@ -9,6 +9,7 @@ import { cleanLook, type PicLook } from '../picLook';
 import { olePreview } from '../olePreview';
 import { isMetafileExt, metafileToSvg } from '../metafile';
 import { hwpToLatex } from '../../math/hwpEq';
+import { registerFontSubst } from '../../fontSubst';
 import * as CFB from 'cfb';
 import { Inflate } from 'pako';
 import type { Columns, DocSettings, LoadedDoc, PageSetup } from '../../types';
@@ -39,7 +40,7 @@ import {
   FIXED_SPACE,
   pushAll,
 } from '../common';
-import { applyPageNumStyle, stripLayout, charMarks, paraAttrs, paraBorderFrom, imgFillFit, langFontsOf, lineColorOf, gradientCss, gradientOf, pageBorderOf, type CharPr, type ParaPr, type BorderFill, type Numbering } from '../hwpx/reader';
+import { applyPageNumStyle, stripLayout, charMarks, formShape, paraAttrs, paraBorderFrom, imgFillFit, langFontsOf, lineColorOf, gradientCss, gradientOf, pageBorderOf, type CharPr, type FormDesc, type ParaPr, type BorderFill, type Numbering } from '../hwpx/reader';
 import { type Gradient, type Mat, type ShapeData, type ShapeItem, type ShapeRaw, HWP_ARROW_SIZES, HWP_ARROW_STYLES, HWP_LINE_STYLES, SHADOW_DEFAULT, SHADOW_UNIT_PX, arrowOf, arrowSizeOf, composeMats, matOfHwp, shapeBounds } from '../shape';
 
 /**
@@ -205,13 +206,16 @@ interface DocInfo {
   bulletHeads: ParaHead[];
   /** '쪽 번호' 스타일의 글자 모양 번호 */
   pageNumCharPr?: number;
-  binData: Map<number, { ext: string; compress: number }>;
+  /** 묶음 자료: 열쇠는 DocInfo 에 적힌 차례(1부터 — 그림 개체가 이 번호로 가리킨다), sid 는 BinData 저장소의 파일 번호 */
+  binData: Map<number, { ext: string; compress: number; sid: number }>;
   /** 호환 문서 대상이 MS 워드 (호환 문서 레코드의 대상 프로그램 2): 한글이 칸 배치를 달리한다 */
   msWord?: boolean;
 }
 
 function parseDocInfo(recs: Rec[]): DocInfo {
   const info: DocInfo = { charPrs: [], paraPrs: [], borderFills: [], numberings: [], bullets: [], bulletHeads: [], binData: new Map() };
+  /** 지금까지 읽은 묶음 자료(BIN_DATA) 레코드 수 */
+  let nBin = 0;
   let counts: number[] = [];
   const fonts: string[][] = [[], [], [], [], [], [], []];
   let faceIdx = 0;
@@ -232,7 +236,10 @@ function parseDocInfo(recs: Rec[]): DocInfo {
             break;
           }
         }
-        fonts[lang].push(wstr(r, 1).s);
+        const face = wstr(r, 1);
+        fonts[lang].push(face.s);
+        // 속성 bit 7: 대체 글꼴이 있다 (종류 1바이트 + 이름) — 저장한 컴퓨터에 없던 글꼴을 한글이 대신 그린 글꼴
+        if (u8(r, 0) & 0x80 && face.end + 3 <= r.data.length) registerFontSubst(face.s, wstr(r, face.end + 1).s);
         faceIdx++;
         break;
       }
@@ -371,6 +378,8 @@ function parseDocInfo(recs: Rec[]): DocInfo {
           border: paraBorderFrom(bfId ? info.borderFills[bfId - 1] : undefined, [34, 36, 38, 40].map((o) => r.dv.getInt16(o, true)), ((a1 >>> 28) & 1) === 1),
           // 속성1 bit 7: 줄 나눔 기준 한글 단위 (0 어절, 1 글자)
           breakChar: ((a1 >>> 7) & 1) === 1,
+          // 속성1 bit 9~15: 공백 최소값 (0~75%: 줄이 넘칠 때 빈칸을 좁힐 수 있는 한도)
+          condense: Math.min(75, (a1 >>> 9) & 0x7f),
         });
         break;
       }
@@ -408,12 +417,15 @@ function parseDocInfo(recs: Rec[]): DocInfo {
         break;
       }
       case T.BIN_DATA: {
+        // 그림 개체는 묶음 자료를 레코드의 차례(1부터)로 가리킨다. 레코드에 적힌 번호는 BinData 저장소의 파일 이름일 뿐이라, 그림을
+        // 지웠다 넣은 문서에서는 둘이 다르다 (d082: 레코드 넷의 번호가 5~8, 그림은 1~4 를 가리킨다)
+        const ord = ++nBin;
         const a = u16(r, 0);
         const type = a & 0xf;
         if (type === 0) break; // 외부 연결
-        const id = u16(r, 2);
+        const sid = u16(r, 2);
         const ext = wstr(r, 4).s;
-        info.binData.set(id, { ext, compress: (a >>> 4) & 3 });
+        info.binData.set(ord, { ext, compress: (a >>> 4) & 3, sid });
         break;
       }
       case T.COMPATIBLE_DOCUMENT:
@@ -465,8 +477,14 @@ class HwpConverter {
   /** 지금 읽는 문단이 놓인 쪽 (0 부터; 쪽 나누기와 줄 정보로 센다) */
   private page = 0;
   private lastVpos = 0;
+  /** 앞 본문 문단의 마지막 줄이 차지한 높이 (줄 높이 + 줄 아래 간격, HWPUNIT) */
+  private lastAdv = 0;
+  /** 앞 본문 문단의 문단 아래 간격 (HWPUNIT) */
+  private lastAfter = 0;
   private topParas = 0;
   private pageMarks = new HwpPageMarks();
+  /** 탭 마크의 구분 값: 이웃한 탭이 모양이 같아도 한 글자 조각으로 합쳐지지 않게 번갈아 0·1 (합쳐지면 탭 여럿이 한 폭으로 그려진다) */
+  private tabSeq = 0;
   /** 머리말/꼬리말을 읽는 중 (쪽 번호 필드를 {{PAGE}} 로) */
   private inHF = false;
   /** 쪽 번호 매기기를 이미 만났다 */
@@ -602,10 +620,13 @@ class HwpConverter {
       // 쪽 세기: 쪽 나누기, 또는 한글이 배치해 둔 줄 정보(첫 줄의 세로 위치)가 되돌아가면 새 쪽 (첫 문단 앞은 세지 않는다)
       const seg = p.children.find((c) => c.tag === T.PARA_LINE_SEG);
       vpos = seg && seg.data.length >= 8 ? i32(seg, 4) : null;
-      if (seg && vpos != null) this.segStats.note(Math.floor(seg.data.length / 36), vpos);
+      if (seg && vpos != null) this.segStats.note(Math.floor(seg.data.length / 36), vpos, seg.data.length >= 24 ? i32(seg, 8) : 0, seg.data.length >= 24 ? i32(seg, 20) : 0);
       const pb = !!(breakType & 0x05);
       const started = this.topParas++ > 0;
-      const reset = started && !pb && vpos != null && vpos < this.lastVpos;
+      // (앞 문단에 딸린 표가 차지한 자리보다 위에서 시작해도 새 쪽이다: 그 표는 쪽을 넘어 이어졌을 수 있다)
+      // 다만 앞 문단의 줄 바로 아래에 이어진 문단은 같은 쪽이다: 그 표는 한글이 다른 데(앞 쪽 끝)에 놓아 이 자리를 차지하지 않았다 (d130)
+      const flows = vpos != null && Math.abs(vpos - (this.lastVpos + this.lastAdv + this.lastAfter + Math.round((pp?.spaceBefore || 0) * 100))) <= 150;
+      const reset = started && !pb && vpos != null && (lineRestarts(vpos, this.lastVpos, this.lastAdv) || ((this.layState.prevFloatEnd || 0) > 0 && !flows && hwpToPx(vpos) < this.layState.prevFloatEnd! - 4));
       // 다단 정의(cold): 구역의 첫 문단에 있으면 그 구역의 다단, 그 밖에는 '다단 설정 나누기' (여기서부터 새 다단)
       const first = this.secFirst;
       this.secFirst = false;
@@ -641,7 +662,12 @@ class HwpConverter {
       // 문단 안에서 줄의 세로 위치가 되돌아간 곳마다 단(쪽)이 바뀐다
       if (seg) for (let o = 36; o + 36 <= seg.data.length; o += 36) if (i32(seg, o + 4) < i32(seg, o - 32)) this.col = this.col < this.colCount - 1 ? this.col + 1 : 0;
       // 다음 문단과는 이 문단 마지막 줄의 세로 위치로 견준다 (여러 줄 문단은 줄 사이에서 쪽이 바뀔 수 있다)
-      if (seg && seg.data.length >= 36) this.lastVpos = i32(seg, (Math.floor(seg.data.length / 36) - 1) * 36 + 4);
+      if (seg && seg.data.length >= 36) {
+        const lo = (Math.floor(seg.data.length / 36) - 1) * 36;
+        this.lastVpos = i32(seg, lo + 4);
+        this.lastAdv = i32(seg, lo + 8) + i32(seg, lo + 20);
+        this.lastAfter = Math.round((pp?.spaceAfter || 0) * 100);
+      }
       if (pb) blocks.push({ type: 'pageBreak' });
       if (zone) blocks.push({ type: 'columnBreak', attrs: { columns: cols, hwp: true } });
       else if (colBreak && !pb) blocks.push({ type: 'columnBreak', attrs: { hwp: true } });
@@ -698,6 +724,8 @@ class HwpConverter {
 
     let inline: JNode[] = [];
     let produced = false;
+    /** 이 문단의 (마지막) 표가 놓인 방식 — 줄 정보 없는 문서에서 표 문단의 줄 높이를 셈할 때 쓴다 */
+    let tablePos: ObjPos | null = null;
     const captions: Captions = { before: [], after: [] };
     const firstCp = this.charPr(shapes[0][1]);
     const firstSize = firstCp?.fontSize || null;
@@ -767,7 +795,7 @@ class HwpConverter {
             const tw = u16(textRec, (i + 1) * 2) | (u16(textRec, (i + 2) * 2) << 16);
             const t = textNode('\t', [
               ...charMarks(this.charPr(shapeAt(i)), this.linkHref),
-              { type: 'tab', attrs: { width: tw > 0 && tw < 0x1000000 ? Math.round(hwpToPx(tw) * 100) / 100 : null, leader: u8(textRec, (i + 3) * 2), type: u8(textRec, (i + 3) * 2 + 1) } },
+              { type: 'tab', attrs: { width: tw > 0 && tw < 0x1000000 ? Math.round(hwpToPx(tw) * 100) / 100 : null, leader: u8(textRec, (i + 3) * 2), type: u8(textRec, (i + 3) * 2 + 1), k: this.tabSeq++ & 1 } },
             ]);
             if (t) inline.push(t);
           } else if (c === 4) {
@@ -790,21 +818,34 @@ class HwpConverter {
           // 원본 보존형 저장: 개체가 든 자리의 원본 글자 모양 번호 (한글은 개체 줄의 줄 간격을 그 글자 크기로 셈한다)
           for (const nd of [...inline.slice(inl0), ...res]) if (OBJ_TYPES.has(nd.type) && nd.attrs?.hwpCp == null) nd.attrs = { ...nd.attrs, hwpCp: shapeAt(i) };
           if (res.length) {
+            const table = ctrlIdOf(ctrl) === 'tbl ' ? res.find((b) => b.type === 'table') : undefined;
+            // 글 앞·글 뒤로 놓인 표는 자리를 차지하지 않는다: 그 자리에 띄운다 (높이 없는 글상자에 담아. HWPX 리더와 같다).
+            // 공문 양식의 직인 자리 등 — 흐름 안에 두면 칸이 그만큼 커진다 (d029: 결재란 표가 다음 쪽으로 밀렸다)
+            const tp = table ? objPosOf(ctrl) : null;
+            const tfp = tp && !tp.inline && (tp.wrap === 'IN_FRONT_OF_TEXT' || tp.wrap === 'BEHIND_TEXT') ? lay.floatPos(tp) : null;
+            if (table && tp && !tfp) tablePos = tp;
             for (const b of res) {
               if (b.type !== 'table') continue;
-              if (!b.attrs?.inline) {
+              if (b === table && tfp) {
+                // 세로 오프셋을 위 여백으로 옮겨 둔 것(convertTable)도 되돌린다: 자리는 글상자가 정한다
+                const a: Record<string, any> = { ...b.attrs, outMargin: null, align: null };
+                delete a.hwpVOff;
+                b.attrs = a;
+              } else if (!b.attrs?.inline) {
                 // 떠 있는 표: 문단 정렬이 아니라 개체의 가로 기준·맞춤을 따른다
                 const op = objPosOf(ctrl);
-                floatTableX(b, { hAl: op.hAl, hRel: op.hRel, hOff: op.hOff * 0.75 }, { indentLeft: pp?.indentLeft || 0 }, inSub ? 0 : this.pageGeom().ml * 0.75);
+                const pg = inSub ? null : this.pageGeom();
+                floatTableX(b, { hAl: op.hAl, hRel: op.hRel, hOff: op.hOff * 0.75 }, { indentLeft: pp?.indentLeft || 0 }, pg ? pg.ml * 0.75 : 0, pg ? { refW: (op.hRel === 'PAPER' ? pg.W : pg.bodyW) * 0.75, w: op.w * 0.75 } : undefined);
               } else if (pAttrs.textAlign === 'center' || pAttrs.textAlign === 'right') b.attrs = { ...b.attrs, align: pAttrs.textAlign };
               else if (pp) indentByPara(b, pp);
             }
-            const table = ctrlIdOf(ctrl) === 'tbl ' ? res.find((b) => b.type === 'table') : undefined;
             // 떠 있는 글상자·도형은 문단 앞에 높이 없는 블록으로, 떠 있는 표는 글을 쪼개지 않고 앞이나 뒤로
             const floats = res.filter((b) => b.attrs?.float);
             const rest = res.filter((b) => !b.attrs?.float);
             lay.before.push(...floats);
-            if (table && lay.placeTable(rest, table, objPosOf(ctrl))) {
+            if (table && tfp) {
+              lay.before.push({ type: 'textBox', attrs: { width: null, height: null, padding: [0, 0, 0, 0], float: tfp }, content: rest });
+            } else if (table && lay.placeTable(rest, table, objPosOf(ctrl))) {
               /* 떠 있는 표: 배치 셈이 맡았다 */
             } else if (rest.length) {
               flush();
@@ -842,6 +883,33 @@ class HwpConverter {
         : null;
     const seq0 = this.layState.seq;
     const done = lay.finish(blocks, lines, floating, { lineSegs, at: lineAt });
+    // 줄 정보가 없는 문단(한글이 배치하지 않은 파일)의 글자처럼 취급하는 표: 표가 곧 그 줄이므로 줄 아래 간격(그 자리의 글자 크기 ×
+    // (줄 간격 - 1))과 문단 아래 간격이 표 아래에 든다 (d107: 머리 표와 본문 사이가 9.6px 더 벌어진다. 한글 PDF 로 확인)
+    if (!inSub && !segV.length) {
+      const tb = done.blocks.filter((b) => !isBreakBlock(b));
+      if (tb.length === 1 && tb[0].type === 'table' && tb[0].attrs?.inline && tb[0].attrs.hwpAfter == null) {
+        const lh = pAttrs.lineHeight;
+        const ratio = lh == null ? 1.6 : /^[\d.]+$/.test(String(lh)) ? parseFloat(String(lh)) : 1;
+        const after = (Math.max(0, ratio - 1) * (firstSize || 10) + (pp?.spaceAfter || 0)) * (96 / 72);
+        if (after > 0.3 && after < 400) tb[0].attrs = { ...tb[0].attrs, hwpAfter: Math.round(after * 100) / 100 };
+      } else if (tb.length === 1 && tb[0].type === 'table' && tb[0].attrs && !tb[0].attrs.inline && tb[0].attrs.hwpAfter == null && tablePos && !tablePos.inline && tablePos.wrap === 'TOP_AND_BOTTOM' && tablePos.vRel === 'PARA' && !inline.length) {
+        // 자리 차지로 떠 있는 표 하나뿐인 문단: 한글은 표를 문단 위에 놓고 문단 자신의 (빈) 줄도 같은 자리에서 시작한다. 다음 문단은
+        // 표 아래(세로 오프셋·바깥 여백 포함)와 그 줄 아래 가운데 더 낮은 곳에서 시작한다 (한글이 저장한 줄 자리로 확인 — d025 의
+        // 제목 밑 얇은 선 표: 표 9.5pt < 줄 11pt × 160% = 17.6pt 라 다음 문단이 줄 높이만큼 내려간다; d051 의 큰 표는 표 아래).
+        // 표가 그 줄보다 낮으면 모자란 만큼을 표 아래에 둔다
+        const lh = pAttrs.lineHeight;
+        const size = Math.max(firstSize || 0, ...shapes.map((s) => this.charPr(s[1])?.fontSize || 0)) || 10;
+        const fixed = lh != null && /^[\d.]+pt$/.test(String(lh)) ? parseFloat(String(lh)) : 0;
+        const ratio = lh == null ? 1.6 : /^[\d.]+$/.test(String(lh)) ? parseFloat(String(lh)) : 1;
+        const line = ((fixed || ratio * size) + (pp?.spaceAfter || 0)) * (96 / 72);
+        const om: number[] = Array.isArray(tb[0].attrs.outMargin) ? tb[0].attrs.outMargin : [0, 0, 0, 0];
+        const outer = (+tb[0].attrs.hwpH || 0) + (+om[2] || 0) + (+om[3] || 0);
+        const after = line - outer;
+        if (+tb[0].attrs.hwpH > 0 && after > 0.3 && after < 400) tb[0].attrs = { ...tb[0].attrs, hwpAfter: Math.round(after * 100) / 100 };
+      }
+    }
+    // 글자처럼 취급하는 그림의 캡션은 그림과 한 줄 상자에 있다: 줄 자리를 그렇게 고쳐 단다
+    const capLead = captionInLine(done.blocks, captions);
     const out = placeCaptions(done.blocks, captions);
     if (!inSub && this.pageHide) {
       const first = out.find((b) => !isBreakBlock(b));
@@ -862,7 +930,7 @@ class HwpConverter {
         if (b.attrs.hwpLen == null) b.attrs.hwpLen = jsonContentSize(b);
         if (startCol > 0) b.attrs.hwpCol = startCol;
       }
-      this.pageMarks.mark(done.lead || out.find((b) => !isBreakBlock(b)), vpos, hwpPage);
+      this.pageMarks.mark(capLead || done.lead || out.find((b) => !isBreakBlock(b)), vpos, hwpPage);
     }
     return out;
   }
@@ -889,6 +957,17 @@ class HwpConverter {
       }
       case 'gso ':
         return this.convertGso(ctrl, inline, captions, lay);
+      case 'form': {
+        // 양식 개체(선택 상자·단추 등): HWPX 리더처럼 한글 모양의 도형으로 (d088: 칸마다 '☐ 원천기술형' 같은 선택 상자.
+        // 빼면 칸이 비고 한글보다 낮아진다)
+        const node = this.formNode(ctrl);
+        if (!node) return [];
+        const fp = lay ? lay.floatPos(objPosOf(ctrl)) : null;
+        if (fp && lay) node.attrs = { ...node.attrs, float: { ...fp, x: Math.round((fp.x - lay.paraLeft()) * 100) / 100 } };
+        else if (!(u32(ctrl, 4) & 1)) node.attrs = { ...node.attrs, [FLOATING]: true };
+        inline.push(node);
+        return [];
+      }
       case 'head':
       case 'foot': {
         // 쪽 종류 (속성 bit 0~1: 0 양쪽, 1 짝수 쪽, 2 홀수 쪽): 양쪽·홀수는 기본 자리에, 짝수는 even 에.
@@ -1111,7 +1190,11 @@ class HwpConverter {
       }
     }
     if (sp & (1 << 2)) this.settings.hideFirst = { ...this.settings.hideFirst, masterPage: true };
-    // 바탕쪽: 구역 정의 아래의 문단 목록들 (양쪽·짝수·홀수 차례)
+    // 바탕쪽: 구역 정의 아래의 문단 목록들 (양쪽·짝수·홀수 차례, 있는 것만).
+    // 어느 것이 있는지는 구역 속성 bit 29(양쪽)·30(짝수)·31(홀수) 에 적혀 있다 (한글 2018 로 확인:
+    // 짝수·홀수 바탕쪽만 있는 문서는 목록이 둘이고 0xC0000000). 비트가 없는 옛 파일은 차례대로 본다.
+    const kinds = (['both', 'even', 'odd'] as const).filter((_, i) => (sp >>> (29 + i)) & 1);
+    const order = kinds.length ? kinds : (['both', 'even', 'odd'] as const);
     const masters: NonNullable<DocSettings['masterPages']> = [];
     let cur: Rec[] | null = null;
     const lists: Rec[][] = [];
@@ -1120,12 +1203,12 @@ class HwpConverter {
       else if (c.tag === T.PARA_HEADER && cur) cur.push(c);
     }
     const g = this.pageGeom();
-    lists.slice(0, 3).forEach((paras, i) => {
+    lists.slice(0, order.length).forEach((paras, i) => {
       if (!paras.some((p) => paraHasContent(p))) return;
       this.inHF = true;
       try {
         const content = this.convertParagraphs(paras, true, undefined, g.bodyW, { x: g.ml, y: g.mt }).map(stripLayoutAttrs);
-        if (content.length) masters.push({ content: content as any, type: (['both', 'even', 'odd'] as const)[i] });
+        if (content.length) masters.push({ content: content as any, type: order[i] });
       } finally {
         this.inHF = false;
       }
@@ -1335,6 +1418,55 @@ class HwpConverter {
     return t;
   }
 
+  /**
+   * 양식 개체: 컨트롤 머리는 개체 공통 속성(크기: 16·20), 그 아래 FORM_OBJECT 레코드(태그 91)는 종류 id 둘(4+4), 글 길이(u32·u16),
+   * 매개 변수 글 "CommonSet:set:218:Name:wstring:9:CheckBox1 ... ButtonSet:set:68:Caption:wstring:5:원천기술형 Value:int:1 ..."
+   * (d088.hwp 로 확인). 종류는 id("+cbt" 선택 상자 등)나 이름(CheckBox1)으로 가린다
+   */
+  private formNode(ctrl: Rec): JNode | null {
+    const rec = ctrl.children.find((c) => c.tag === 91);
+    if (!rec || rec.data.length < 16 || ctrl.data.length < 24) return null;
+    const n = u16(rec, 12);
+    const s = new TextDecoder('utf-16le').decode(rec.data.subarray(14, Math.min(rec.data.length, 14 + n * 2)));
+    const p = parseFormParams(s);
+    const id = String.fromCharCode(rec.data[3], rec.data[2], rec.data[1], rec.data[0]);
+    const name = p.Name || '';
+    const kind: FormDesc['kind'] | null =
+      id === '+cbt' || /^CheckBox/i.test(name) ? 'checkBtn'
+      : id === '+rbt' || /^RadioButton/i.test(name) ? 'radioBtn'
+      : /^ComboBox/i.test(name) || id === '+cbx' || id === '+cmb' ? 'comboBox'
+      : /^ListBox/i.test(name) || id === '+lbx' ? 'listBox'
+      : /^Edit/i.test(name) || id === '+edt' ? 'edit'
+      : id === '+pbt' || /^(Push|Command)?Button/i.test(name) ? 'btn'
+      : null;
+    if (!kind) return null;
+    /** 윈도 색 값(0x00BBGGRR) → #RRGGBB */
+    const color = (v: string | undefined, dflt: string) => {
+      const c = Number(v);
+      if (!Number.isFinite(c) || c < 0 || c > 0xffffff) return dflt;
+      const hex = (x: number) => x.toString(16).padStart(2, '0');
+      return ('#' + hex(c & 255) + hex((c >> 8) & 255) + hex((c >> 16) & 255)).toUpperCase();
+    };
+    const cs = Number(p.CharShapeID);
+    return formShape(
+      {
+        kind,
+        w: hwpToPx(u32(ctrl, 16)),
+        h: hwpToPx(u32(ctrl, 20)),
+        fore: color(p.ForeColor, '#000000'),
+        back: color(p.BackColor, '#FFFFFF'),
+        transparent: p.BackStyle === '0',
+        caption: p.Caption || '',
+        checked: p.Value === '1',
+        label: p.Text || p.SelectedValue || '',
+        text: p.Text || '',
+        password: p.PasswordChar || '',
+        align: p.AlignText === '1' ? 'center' : p.AlignText === '2' ? 'right' : 'left',
+      },
+      Number.isInteger(cs) && cs >= 0 ? this.charPr(cs) : undefined,
+    );
+  }
+
   private convertGso(ctrl: Rec, inline: JNode[], captions?: Captions, lay?: ParaLayout): JNode[] {
     /** 떠 있는 개체의 자리 (글자처럼 취급하거나 자리를 셈할 수 없으면 null) */
     const fp = lay ? lay.floatPos(objPosOf(ctrl)) : null;
@@ -1387,7 +1519,11 @@ class HwpConverter {
         const capH = lastSeg && lo >= 0 ? hwpToPx(i32(lastSeg, lo + 4) + i32(lastSeg, lo + 8)) : 16;
         const y = capList.top ? fp.y - capList.gap - capH : fp.y + h + capList.gap;
         capFloats.push({ type: 'textBox', attrs: { width: w || null, height: null, padding: [0, 0, 0, 0], float: { x: fp.x, y: Math.round(y * 100) / 100, ...(fp.behind ? { behind: true } : {}), ...(fp.py != null ? { py: Math.round((fp.py + y - fp.y) * 100) / 100 } : {}) } }, content: capBlocks });
-      } else if (captions) (capList.top ? captions.before : captions.after).push(...capBlocks);
+      } else if (captions) {
+        (capList.top ? captions.before : captions.after).push(...capBlocks);
+        captions.gap = capList.gap;
+        (captions.sizes ||= []).push({ n: capBlocks.length, gap: capList.gap });
+      }
     }
     const top = ctrl.children.find((c) => c.tag === T.SHAPE_COMPONENT) || null;
     const topKind = top ? ctrlIdOf(top) : '';
@@ -1749,10 +1885,52 @@ export interface Caption {
   blocks: JNode[];
 }
 
+/**
+ * 양식 개체의 매개 변수 글: "이름:종류:값" 이 빈칸으로 이어진다. wstring 은 "이름:wstring:길이:글"(글에 빈칸이 있을 수 있다),
+ * set 은 "이름:set:길이:" 뒤에 안의 항목들이 이어진다 (안의 항목도 같은 꼴이므로 평평하게 읽는다). 같은 이름은 뒤 것이 이긴다
+ */
+export function parseFormParams(s: string): Record<string, string> {
+  const out: Record<string, string> = {};
+  let i = 0;
+  const upTo = (ch: string) => {
+    const k = s.indexOf(ch, i);
+    if (k < 0) return null;
+    const v = s.slice(i, k);
+    i = k + 1;
+    return v;
+  };
+  for (let guard = 0; i < s.length && guard < 2000; guard++) {
+    while (s[i] === ' ') i++;
+    if (i >= s.length) break;
+    const key = upTo(':');
+    const type = key != null ? upTo(':') : null;
+    if (key == null || type == null) break;
+    if (type === 'set') {
+      if (upTo(':') == null) break;
+      continue;
+    }
+    if (type === 'wstring') {
+      const len = Number(upTo(':'));
+      if (!Number.isInteger(len) || len < 0) break;
+      out[key] = s.slice(i, i + len);
+      i += len;
+      continue;
+    }
+    const sp = s.indexOf(' ', i);
+    out[key] = s.slice(i, sp < 0 ? s.length : sp);
+    i = sp < 0 ? s.length : sp;
+  }
+  return out;
+}
+
 /** 문단 안 개체(그림 등)의 캡션: 그 문단 앞(위 캡션)과 뒤(아래·옆 캡션)에 놓는다 */
 export interface Captions {
   before: JNode[];
   after: JNode[];
+  /** 개체와 캡션 사이 (px): 글자처럼 취급하는 그림의 캡션을 그림 줄에 붙이는 데 쓴다 (hwpLayout 의 captionInLine) */
+  gap?: number;
+  /** 개체마다 (나온 차례대로): 그 캡션의 문단 수와 개체와의 간격. 캡션 달린 그림이 줄마다 하나씩인 문단을 나누는 데 쓴다 */
+  sizes?: { n: number; gap: number }[];
 }
 
 /** 캡션 LIST_HEADER: 문단 수(2) 속성(4) 예비(2) 다음 캡션 속성(4)의 bit 0~1 이 방향 (0 왼, 1 오른, 2 위, 3 아래) */
@@ -1923,22 +2101,40 @@ export function assembleTable(
     const right = j <= nCols ? x[j]! : left + 60 * (j - i);
     for (let k = i; k < j; k++) x[k] = left + ((right - left) * (k - i + 1)) / (j - i + 1);
   }
-  for (let i = 1; i <= nCols; i++) if (x[i]! <= x[i - 1]!) x[i] = x[i - 1]! + 4;
+  /** 경계가 뒤집혀(칸 폭이 줄마다 어긋난 표) 억지로 띄운 열 */
+  const forced = new Set<number>();
+  for (let i = 1; i <= nCols; i++) {
+    if (x[i]! <= x[i - 1]!) {
+      x[i] = x[i - 1]! + 4;
+      forced.add(i - 1);
+    }
+  }
+  // 줄마다 칸 폭의 합이 다른 표: 한글은 표의 오른쪽 끝을 표 너비에 두고, 합이 모자란 줄의 마지막 칸을 거기까지 늘인다
+  // (d107 의 결재란: 위 두 줄은 683.5px, 나머지 줄은 668.4px — 수신자 칸의 글이 683.5px 까지 찍힌다. 한글 PDF 로 확인).
+  // 표 너비까지 닿는 칸이 실제로 있을 때만 (적힌 표 너비만 큰 문서는 그대로 둔다)
+  if (tableWidth > x[nCols]! + 1 && tableWidth < x[nCols]! + 200 && cells.some((c) => c.col + c.cs === nCols && c.w > 0 && Math.abs(x[c.col]! + c.w - tableWidth) < 1)) x[nCols] = tableWidth;
   let total = x[nCols]!;
   const scale = tableWidth && total > tableWidth + 1 ? tableWidth / total : 1;
   // 0.001px 까지 둔다: 정수로 자르면 칸이 원본보다 조금 좁아져 칸에 꼭 맞던 글이 한글에서 줄을 바꾼다
   // (0.1px 로 자르면 저장할 때 HWPUNIT 로 되돌린 칸 너비가 원본과 어긋난다: 원본 보존형 저장)
   const bounds = x.map((v) => Math.round(v! * scale * 1000) / 1000);
   total = bounds[nCols];
-  const finalW = bounds.slice(1).map((v, i) => Math.max(1, Math.min(2000, Math.round((v - bounds[i]) * 1000) / 1000)));
-  // 병합 때문에 생긴 아주 좁은 열(셀 안 여백보다 좁음)은 이웃 열에 합친다
+  /** 열마다의 폭 (1px 로 올리기 전: 줄마다 경계가 조금씩 달라 생긴 폭 없는 열을 가린다) */
+  const rawW = bounds.slice(1).map((v, i) => v - bounds[i]);
+  const finalW = rawW.map((w) => Math.max(1, Math.min(2000, Math.round(w * 1000) / 1000)));
+  // 병합 때문에 생긴 아주 좁은 열(셀 안 여백보다 좁음)은 이웃 열에 합친다 — 억지로 띄운 열과 폭이 거의 없는(1px 미만) 열만.
+  // 실제 칸 폭에서 나온 좁은 열은 그대로 둔다: 합치면 그 열에서 끝나는 칸이 그만큼 좁아져 칸에 꼭 맞던 글이 줄을 바꾼다
+  // (d029 의 결재란: 39열 표에서 '/전송' 칸이 33.2px → 28.1px 로 줄어 두 줄이 되고 표가 다음 쪽으로 밀렸다)
   for (let k = finalW.length - 1; k >= 0 && finalW.length > 1; k--) {
     if (finalW[k] >= 8) continue;
+    if (!forced.has(k) && rawW[k] >= 1) continue;
     const covering = cells.filter((c) => c.col <= k && k < c.col + c.cs);
     if (covering.some((c) => c.cs === 1)) continue;
     const target = k + 1 < finalW.length ? k + 1 : k - 1;
     finalW[target] += finalW[k];
     finalW.splice(k, 1);
+    rawW[target] += rawW[k];
+    rawW.splice(k, 1);
     for (const c of cells) {
       if (c.col <= k && k < c.col + c.cs) c.cs--;
       else if (c.col > k) c.col--;
@@ -1981,7 +2177,7 @@ export async function readHwp(data: Uint8Array): Promise<LoadedDoc> {
   // 원본 보존형 저장: 브라우저가 못 그리는 원본 그림(WMF·OLE 등)은 원본 바이트를 남긴다 (고치지 않은 문단이 원본 번호로 가리킨다)
   const binRaw: Record<string, string> = {};
   for (const [id, b] of info.binData) {
-    const name = `BIN${id.toString(16).toUpperCase().padStart(4, '0')}.${b.ext}`;
+    const name = `BIN${b.sid.toString(16).toUpperCase().padStart(4, '0')}.${b.ext}`;
     const e = find('BinData/' + name) || find(name);
     if (!e) continue;
     let bytes = new Uint8Array(e.content as any);

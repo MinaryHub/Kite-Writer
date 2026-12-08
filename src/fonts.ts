@@ -1,3 +1,6 @@
+import { isHftFont } from './hftWidths';
+import { fontSubst } from './fontSubst';
+
 /** 기본 제공 글꼴 목록 (시스템 글꼴 목록을 얻지 못한 경우에도 사용) */
 export const KOREAN_FONTS = [
   '함초롬바탕',
@@ -94,33 +97,49 @@ const privateLoaded = new Set<string>();
 
 /** 문서의 글꼴 이름 → 같은 글꼴의 다른 이름들 (옛 한양시스템 이름, 한글이 쓰는 HY 이름, 윈도우에 영문으로 설치된 이름) */
 const FONT_ALIASES: Record<string, string[]> = {
-  한양중고딕: ['HY중고딕', 'HYGothic-Medium'],
+  한컴바탕: ['Haansoft Batang', 'HANBatang'],
+  한컴돋움: ['Haansoft Dotum', 'HANDotum'],
+  한양중고딕: ['HY중고딕', 'HYGothic-Medium', 'HYGothic'],
   한양견고딕: ['HY견고딕', 'HYGothic-Extra'],
-  한양신명조: ['HY신명조', 'HYSinMyeongJo-Medium'],
+  한양신명조: ['HY신명조', 'HYSinMyeongJo-Medium', 'HYSinMyeongJo'],
   한양견명조: ['HY견명조', 'HYMyeongJo-Extra'],
-  한양그래픽: ['HY그래픽', 'HYGraphic-Medium'],
-  한양궁서: ['HY궁서', 'HYGungSo-Bold'],
-  한양목판: ['HY목판L', 'HYPMokGak-Bold'],
-  한양엽서: ['HY엽서M', 'HYPost-Medium'],
-  한양얕은샘물: ['HY얕은샘물M', 'HYShortSamul-Medium'],
-  '#신명조': ['HY신명조', 'HYSinMyeongJo-Medium'],
-  '#중고딕': ['HY중고딕', 'HYGothic-Medium'],
+  한양그래픽: ['HY그래픽', 'HYGraphic-Medium', 'HYGraphic'],
+  한양궁서: ['HY궁서', 'HYGungSo-Bold', 'HYGungSo'],
+  한양목판: ['HY목판L', 'HYPMokGak-Bold', 'HYPMokGak'],
+  한양엽서: ['HY엽서M', 'HYPost-Medium', 'HYPost'],
+  한양얕은샘물: ['HY얕은샘물M', 'HYShortSamul-Medium', 'HYShortSamul'],
+  '#신명조': ['HY신명조', 'HYSinMyeongJo-Medium', 'HYSinMyeongJo'],
+  '#중고딕': ['HY중고딕', 'HYGothic-Medium', 'HYGothic'],
   '#견고딕': ['HY견고딕', 'HYGothic-Extra'],
   '#견명조': ['HY견명조', 'HYMyeongJo-Extra'],
-  '#헤드라인': ['HY헤드라인M', 'HYHeadLine-Medium'],
-  '#궁서': ['HY궁서', 'HYGungSo-Bold'],
-  HY헤드라인M: ['HYHeadLine-Medium'],
-  HY중고딕: ['HYGothic-Medium'],
+  '#헤드라인': ['HY헤드라인M', 'HYHeadLine-Medium', 'HYHeadLine'],
+  '#궁서': ['HY궁서', 'HYGungSo-Bold', 'HYGungSo'],
+  // 윈도우(DirectWrite)는 영문 이름 끝의 굵기 낱말(-Medium, -Bold)을 떼어 패밀리 이름으로 삼는다: 'HYGothic-Medium' 은
+  // 패밀리 'HYGothic' 의 중간 굵기가 되어, 설치되어 있어도 한글 이름(HY중고딕)이나 온 이름으로는 브라우저가 찾지 못한다.
+  // 그래서 굵기 낱말을 뗀 이름도 함께 둔다 (HY견고딕 'HYGothic-Extra' 처럼 굵기 낱말이 아닌 것은 그대로 잡힌다)
+  HY헤드라인M: ['HYHeadLine-Medium', 'HYHeadLine'],
+  HY중고딕: ['HYGothic-Medium', 'HYGothic'],
   HY견고딕: ['HYGothic-Extra'],
-  HY신명조: ['HYSinMyeongJo-Medium'],
+  HY신명조: ['HYSinMyeongJo-Medium', 'HYSinMyeongJo'],
   HY견명조: ['HYMyeongJo-Extra'],
-  HY그래픽: ['HYGraphic-Medium'],
-  HY궁서: ['HYGungSo-Bold'],
+  HY그래픽: ['HYGraphic-Medium', 'HYGraphic'],
+  HY그래픽M: ['HY그래픽', 'HYGraphic-Medium', 'HYGraphic'],
+  HY궁서: ['HYGungSo-Bold', 'HYGungSo'],
+  HY궁서B: ['HY궁서', 'HYGungSo-Bold', 'HYGungSo'],
+  HY목각파임B: ['HYPMokGak-Bold', 'HYPMokGak'],
+  HY얕은샘물M: ['HYShortSamul-Medium', 'HYShortSamul'],
   HY울릉도M: ['HYwulM'],
-  HY엽서M: ['HYPost-Medium'],
+  HY엽서M: ['HYPost-Medium', 'HYPost'],
   HY엽서L: ['HYPost-Light'],
-  // 한컴 자체 형식(HFT) 영문 글꼴이라 브라우저가 못 쓰는 것: 글자 폭이 같은 계열로 (한글에서 잰 폭이 Palatino 와 같다)
-  'HCI Poppy': ['Palatino Linotype', 'Book Antiqua', 'Palatino'],
+  // 한컴 자체 형식(HFT) 영문 글꼴이라 브라우저가 못 쓰는 것: 한글에서 잰 글자 폭이 거의 같은 글꼴로
+  // (HCI Poppy = Book Antiqua, HCI Hollyhock = Arial, HCI Tulip = Times New Roman — 글자마다 0.002em 안쪽)
+  'HCI Poppy': ['Book Antiqua', 'Palatino Linotype', 'Palatino'],
+  'HCI Hollyhock': ['Arial', 'Microsoft Sans Serif', 'Liberation Sans', 'Helvetica'],
+  'HCI Tulip': ['Times New Roman', 'Liberation Serif', 'Times'],
+  // 옛 HFT 기본 글꼴: 영문·숫자가 모두 반각(0.5em)인 고정폭이라 고정폭 글꼴로 (비례폭 글꼴을 반각에 맞추면 글자가 겹친다)
+  명조: ['바탕체', 'BatangChe'],
+  고딕: ['돋움체', 'DotumChe'],
+  산세리프: ['돋움체', 'DotumChe'],
 };
 
 /** 한컴 폴더에서 올릴 수 있는 글꼴이면 그 파일의 이름(별칭 포함) */
@@ -141,7 +160,24 @@ export function fontMissing(name: string): boolean {
 /** 그 이름으로는 못 그리지만 다른 이름으로 설치되어 있으면 그 이름 */
 function usableAlias(name: string): string | null {
   for (const a of FONT_ALIASES[name.trim()] || []) if (fontUsable(a)) return a;
-  return null;
+  return boldFamily(name);
+}
+
+/**
+ * 윈도우(DirectWrite)는 'KoPub돋움체 Bold' 같은 글꼴을 패밀리 'KoPub돋움체' 의 굵은 꼴로 묶는다. 크로미움은 이름 끝의
+ * Light·Medium·ExtraBold 따위는 스스로 풀어 그 꼴을 찾지만 Bold 는 풀지 않아, 설치되어 있어도 그 이름으로는 그리지 못하고
+ * 대체 글꼴로 넘어간다 (한글은 그 글꼴로 그린다). 그럴 때 쓸 패밀리 이름 — 굵게(fontWeightFallback)와 함께 써야 그 꼴이 잡힌다
+ */
+function boldFamily(name: string): string | null {
+  const m = /^(.+?)[ -]Bold$/i.exec(name.trim());
+  const base = m ? m[1].trim() : '';
+  return base && fontUsable(base) ? base : null;
+}
+
+/** 패밀리로 묶인 굵은 꼴을 그 패밀리 이름 + 굵게로 그리는 글꼴인가 (굵은 꼴 자체가 문서의 글꼴이므로 글자 폭도 그 꼴로 잰다) */
+export function isFamilyBoldFace(name: string): boolean {
+  const n = name.trim();
+  return !!n && !fontUsable(n) && !embeddedAliases.has(n) && !(FONT_ALIASES[n] || []).some((a) => fontUsable(a)) && !!boldFamily(n);
 }
 
 /**
@@ -206,6 +242,11 @@ export function collectFontNames(doc: any): Set<string> {
     for (const c of n.content || []) walk(c);
   };
   walk(doc);
+  // 문서가 적어 둔 대체 글꼴도 (그 글꼴이 한컴 폴더에만 있으면 올려야 쓸 수 있다)
+  for (const n of [...out]) {
+    const s = fontSubst.get(n);
+    if (s) out.add(s);
+  }
   return out;
 }
 
@@ -284,7 +325,10 @@ export function fontWeightFallback(name: string): string | null {
   if (!HEAVY_RE.test(name)) return null;
   const n = name.trim();
   if (embeddedFamilies.has(n)) return null;
-  if (fontUsable(n) || usableAlias(n)) return null;
+  if (fontUsable(n)) return null;
+  // 'KoPub돋움체 Bold' 를 패밀리 'KoPub돋움체' 로 그릴 때는 굵게를 주어야 그 굵은 꼴이 쓰인다
+  if (!(FONT_ALIASES[n] || []).some((a) => fontUsable(a)) && boldFamily(n)) return '700';
+  if (usableAlias(n)) return null;
   // 한컴 폴더에서 실제 글꼴을 올릴 수 있으면 굵기를 흉내 내지 않는다
   if (privateFontFor(n)) return null;
   return '700';
@@ -329,10 +373,25 @@ export function fontStack(name: string, opts: { canvas?: boolean; ea?: string | 
   const eaSafe = opts.ea ? opts.ea.replace(/[\u0000-\u001f\u007f'"\\;:{}()<>@[\]]/g, '').trim().slice(0, 80) : '';
   const eaAlias = eaSafe && !fontUsable(eaSafe) ? usableAlias(eaSafe) : null;
   const eaPart = eaSafe && eaSafe !== safe ? (eaAlias ? `, '${eaAlias}', '${eaSafe}'` : `, '${eaSafe}'`) : '';
-  const q = pdfAlias + (alias ? `'${alias}', '${safe}'` : `'${safe}'`);
+  // 문서가 적어 둔 대체 글꼴 (fontSubst.ts): 글꼴이 이 컴퓨터에 없을 때 한글이 대신 그리는 글꼴을 바로 뒤에 둔다
+  let subst = '';
+  const substName = !alias && !direct && !fontUsable(safe) ? fontSubst.get(safe) : undefined;
+  if (substName) {
+    const s2 = substName.replace(/[\u0000-\u001f\u007f'"\\;:{}()<>@[\]]/g, '').trim().slice(0, 80);
+    const a2 = s2 && !fontUsable(s2) ? usableAlias(s2) : null;
+    if (s2) subst = a2 ? `, '${a2}', '${s2}'` : `, '${s2}'`;
+  }
+  const q = pdfAlias + (alias ? `'${alias}', '${safe}'` : `'${safe}'`) + subst;
   if (/D2Coding|Consolas|Courier|Mono|코딩/i.test(name)) return `${q}${eaPart}, D2Coding, Consolas, monospace`;
-  // kite-sym: 가운뎃점(·) 등 몇몇 기호만 맡는 글꼴(editor.css 의 @font-face, unicode-range).
-  // 휴먼명조·HY 계열 글꼴은 이 기호를 전각으로 그리지만 한글은 기호 글꼴로 반각으로 보여 주므로 그에 맞춘다.
+  // 가운뎃점(·, U+00B7)과 비슷한 점 기호(U+2027, U+2219, U+22C5): 한글은 그 글자에 걸린 글꼴(가운뎃점은 영문 글꼴,
+  // 나머지는 기호 글꼴)의 글리프를 그대로 그린다 — 굴림체·돋움체·휴먼명조·HY헤드라인M 은 전각, 굴림 0.375em, 바탕 0.333em,
+  // 맑은 고딕 0.218em 등. 그래서 글꼴 자신의 글리프를 먼저 쓰게 둔다.
+  //  - HFT 글꼴(한양신명조·HCI Poppy 등)은 대신 그리는 글꼴(HY신명조는 전각, Palatino 는 0.25em)과 폭이 달라
+  //    kite-sym(editor.css 의 @font-face, 이 기호들만 맡는다)으로 그리고 hwpMetrics 가 한글의 폭(hftCharEm)으로 맞춘다.
+  //  - 글꼴에 이 기호가 없으면 한글은 한컴바탕(돋움은 한컴돋움, 맑은 고딕은 함초롬돋움)의 것으로 그린다: kite-sub·kite-subd
+  const hft = isHftFont(safe);
+  const sym = hft ? `'kite-sym', ` : '';
+  const sub = hft || /^(맑은 고딕|Malgun Gothic)$/i.test(safe) ? '' : /^(돋움|Dotum|굴림|Gulim|새굴림|New Gulim)$/i.test(safe) ? `, 'kite-subd'` : `, 'kite-sub'`;
   // 한글은 설치되지 않은 글꼴을 기본 글꼴(함초롬바탕)로 보여 준다. 이름이 분명히 고딕 계열일 때만 고딕으로 대신한다
   // macOS: 일반 serif/sans-serif 는 'Apple SD Gothic Neo' 로 풀리는데 그 글꼴의 한글 폭은 0.865em 이라
   // 한글 글꼴(모두 1em)보다 좁아 줄 바꿈이 달라진다. 한글 폭이 1em 에 가깝고 계열이 맞는 나눔·애플 글꼴을 앞에 둔다
@@ -341,8 +400,8 @@ export function fontStack(name: string, opts: { canvas?: boolean; ea?: string | 
   // 한글은 그 글꼴에 없으므로 뒤의 한글 글꼴로 넘어간다. 한글 글꼴(이름이 영문인 것 포함)에는 끼워 넣지 않는다
   const latin = /^[\x20-\x7e]+$/.test(safe) && !KOREAN_ASCII_RE.test(safe) ? (sans ? `, Arial, 'Liberation Sans', Helvetica` : `, 'Times New Roman', 'Liberation Serif'`) : '';
   return sans
-    ? `'kite-sym', ${q}${latin}${eaPart}, '함초롬돋움', 'HCR Dotum', '맑은 고딕', 'Malgun Gothic', 'NanumGothic', 'AppleGothic', sans-serif, 'Segoe UI Symbol', Wingdings`
-    : `'kite-sym', ${q}${latin}${eaPart}, '함초롬바탕', 'HCR Batang', '휴먼명조', '바탕', Batang, 'NanumMyeongjo', 'AppleMyungjo', serif, 'Segoe UI Symbol', Wingdings`;
+    ? `${sym}${q}${sub}${latin}${eaPart}, '함초롬돋움', 'HCR Dotum', '맑은 고딕', 'Malgun Gothic', 'NanumGothic', 'AppleGothic', sans-serif, 'Segoe UI Symbol', Wingdings`
+    : `${sym}${q}${sub}${latin}${eaPart}, '함초롬바탕', 'HCR Batang', '휴먼명조', '바탕', Batang, 'NanumMyeongjo', 'AppleMyungjo', serif, 'Segoe UI Symbol', Wingdings`;
 }
 
 export function cssFontFamily(name: string): string {

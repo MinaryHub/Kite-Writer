@@ -4,7 +4,7 @@ import { Plugin, PluginKey, Selection } from '@tiptap/pm/state';
 import { getEditorExtensions } from '../editor/extensions';
 import { sanitizeDoc } from '../editor/sanitize';
 import type { DocMeta, DocProtect, DocSettings, FormatId, KDocument, SaveFormatId } from '../types';
-import { defaultSettings } from '../formats/common';
+import { PX_PER_MM, defaultSettings } from '../formats/common';
 import type { LayoutResult } from '../editor/extensions/pagination';
 import { tabFillKey } from '../editor/extensions/tabFill';
 
@@ -70,6 +70,14 @@ export class DocTab {
     });
     // 한글 문서는 한글과 같은 글자 폭으로 (줄 바꿈·쪽 나누기가 한글과 맞게)
     this.editor.storage.hwpMetrics.enabled = !!this.settings.hwpMetrics;
+    // 본문 폭(px): 줄 정보 없는 문단이 한 줄에 들어가는지 볼 때 쓴다 (다단은 단 폭이 달라 모른다고 한다)
+    this.editor.storage.hwpMetrics.bodyW = () => {
+      const p = this.settings.page;
+      if (p.columns && p.columns.count > 1) return null;
+      const w = p.landscape ? Math.max(p.width, p.height) : p.width;
+      const px = (w - p.marginLeft - (p.gutter || 0) - p.marginRight) * PX_PER_MM;
+      return px > 40 ? px : null;
+    };
     if (init.content) this.setContent(init.content, true);
     this.savedDoc = this.editor.state.doc;
     // 보호된 문서: 도구 상자·명령이 편집기를 직접 고치는 것도 막는다.

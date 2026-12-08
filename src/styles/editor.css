@@ -1,8 +1,20 @@
-/* 가운뎃점 등 몇몇 기호는 문서 글꼴과 상관없이 반각으로 (한글의 '기호' 글꼴 역할). fonts.ts 의 fontStack 이 맨 앞에 둔다 */
+/* 가운뎃점 등 점 기호만 맡는 글꼴들 (fonts.ts 의 fontStack 이 끼워 넣는다).
+   kite-sym: 한컴 전용(HFT) 글꼴의 점 기호 — 대신 그리는 글꼴의 것이 아니라 이 글리프로 그리고 폭은 hwpMetrics 가 맞춘다.
+   kite-sub·kite-subd: 글꼴에 점 기호가 없을 때 — 한글은 한컴바탕(굴림·돋움은 한컴돋움)의 것으로 그린다 */
 @font-face {
   font-family: 'kite-sym';
   src: local('함초롬바탕'), local('HCR Batang'), local('Times New Roman');
   unicode-range: U+00B7, U+2027, U+2219, U+22C5;
+}
+@font-face {
+  font-family: 'kite-sub';
+  src: local('한컴바탕'), local('Haansoft Batang'), local('함초롬바탕'), local('HCR Batang'), local('Times New Roman');
+  unicode-range: U+2027, U+2219, U+22C5;
+}
+@font-face {
+  font-family: 'kite-subd';
+  src: local('한컴돋움'), local('Haansoft Dotum'), local('함초롬돋움'), local('HCR Dotum'), local('Arial');
+  unicode-range: U+2027, U+2219, U+22C5;
 }
 
 /* ===== 문서 본문 (한글 기본값: 함초롬바탕 10pt, 줄 간격 160%, 양쪽 정렬) ===== */
@@ -681,6 +693,11 @@ ol[style*='k-gov'] ol ol ol ol ol ol ol:not([style*='list-style-type']) { list-s
 :is(.workspace.hwp-metrics .ProseMirror, .kdoc-content.hwp-metrics) :is(span, strong, b, em, i, u, s, mark, a, sub, sup):not(.katex, .katex *) {
   line-height: 0;
 }
+/* 한글은 글자 쌍의 간격을 조정(커닝)하지 않는다: 글꼴의 글자 폭 그대로 놓는다 (켜 두면 영문이 한글보다 좁아져
+   줄 바꿈 자리가 달라진다 — KoPub바탕체 10.5pt 'Electron Probe Micro Analyzer' 가 2px 좁다) */
+:is(.workspace.hwp-metrics .ProseMirror, .kdoc-content.hwp-metrics) {
+  font-kerning: none;
+}
 /* 한글 문서의 제목 칸은 모양이 보통 칸과 같다 (바탕색은 칸 속성으로 따로 칠한다) */
 :is(.workspace.hwp-metrics .ProseMirror, .kdoc-content.hwp-metrics) th {
   background: transparent;
@@ -694,9 +711,17 @@ ol[style*='k-gov'] ol ol ol ol ol ol ol:not([style*='list-style-type']) { list-s
    (굵은 선은 칸 속성이 그 절반을 --bh-t / --bh-b 로 준다. 없으면 1px 선) */
 @property --bh-t { syntax: '*'; inherits: false; }
 @property --bh-b { syntax: '*'; inherits: false; }
-:is(.workspace.hwp-metrics .ProseMirror, .kdoc-content.hwp-metrics) :is(td, th):not(tr.pg-push-row > *) {
+:is(.workspace.hwp-metrics .ProseMirror, .kdoc-content.hwp-metrics) :is(td, th) {
   padding-top: max(0px, calc(var(--cm-t, 0.5mm) - var(--bh-t, 0.5px)));
   padding-bottom: max(0px, calc(var(--cm-b, 0.5mm) - var(--bh-b, 0.5px)));
+}
+/* 다음 쪽으로 민 줄도 같다: 민 높이에 줄인 안 여백을 더한다. 줄이지 않으면 민 줄만 글이 0.5px 낮고 줄이 1px 높다
+   (d036 7쪽: 민 줄의 글이 한글보다 0.6px 낮았다). 재는 동안은 자연 상태 */
+:is(.workspace.hwp-metrics .ProseMirror, .kdoc-content.hwp-metrics) tr.pg-push-row > :is(td, th) {
+  padding-top: calc(var(--pg-push) + max(0px, calc(var(--cm-t, 0.5mm) - var(--bh-t, 0.5px))));
+}
+:is(.workspace.hwp-metrics .ProseMirror.pg-measuring, .workspace.hwp-metrics .ProseMirror .pg-measuring, .kdoc-content.hwp-metrics.pg-measuring, .kdoc-content.hwp-metrics .pg-measuring) tr.pg-push-row > :is(td, th) {
+  padding-top: max(0px, calc(var(--cm-t, 0.5mm) - var(--bh-t, 0.5px)));
 }
 /* 안 여백이 테두리 절반보다 작아 위에서 다 줄이지 못한 칸(--cneg-*: 칸 속성이 준다): 첫·끝 블록을 그만큼 테두리 쪽으로 당긴다.
    값은 칸마다 다시 0 으로 두어 안에 든 표의 칸으로 이어지지 않게 한다 */
@@ -704,11 +729,36 @@ ol[style*='k-gov'] ol ol ol ol ol ol ol:not([style*='list-style-type']) { list-s
   --cneg-t: 0px;
   --cneg-b: 0px;
 }
-:is(.workspace.hwp-metrics .ProseMirror, .kdoc-content.hwp-metrics) :is(td, th):not(tr.pg-push-row > *) > :first-child {
+:is(.workspace.hwp-metrics .ProseMirror, .kdoc-content.hwp-metrics) :is(td, th) > :first-child {
   margin-top: var(--cneg-t);
 }
-:is(.workspace.hwp-metrics .ProseMirror, .kdoc-content.hwp-metrics) :is(td, th):not(tr.pg-push-row > *) > :last-child {
+:is(.workspace.hwp-metrics .ProseMirror, .kdoc-content.hwp-metrics) :is(td, th) > :last-child {
   margin-bottom: var(--cneg-b);
+}
+/* 칸 안의 표: 표 상자에는 바깥 테두리(겹친 1px 선)의 바깥쪽 절반이 위아래로 0.5px 씩 더 들어 한글이 적은 표 높이보다 1px 높다.
+   표가 여럿 쌓인 칸에서는 그만큼씩 아래로 밀리므로 위아래로 0.5px 씩 당겨 표 선이 한글의 자리에 오게 한다 */
+:is(.workspace.hwp-metrics .ProseMirror, .kdoc-content.hwp-metrics) :is(td, th) > .tableWrapper {
+  margin-top: -0.5px;
+  margin-bottom: -0.5px;
+}
+:is(.workspace.hwp-metrics .ProseMirror, .kdoc-content.hwp-metrics) :is(td, th) > .tableWrapper:first-child {
+  margin-top: calc(var(--cneg-t) - 0.5px);
+}
+/* 본문에 바로 놓인 표도 같다: 한글이 줄 자리를 적어 두지 않은 문서(자연 배치)에서는 표마다 1px 씩 아래로 밀려 쪽 끝의 줄이
+   다음 쪽으로 넘어간다 (한글 PDF 로 잰 값: 가는 구분선 표 앞뒤 문단 사이가 22.4px, 당기지 않으면 23.4px).
+   표의 바깥 여백은 감싼 상자 밖으로 나가 이 여백과 더해진다. 한글 자리에 맞춰 놓는 표(hwpTop)는 쪽 나누기가 맞추므로 빼 둔다
+   (그런 표까지 당기면 쪽 맨 위부터 2~4px 위로 올라간다: d015·d150) */
+:is(.workspace.hwp-metrics .ProseMirror, .kdoc-content.hwp-metrics) > .tableWrapper[data-flow] {
+  margin-top: -0.5px;
+  margin-bottom: -0.5px;
+}
+/* 인쇄용 사본은 화면에서 잰 자리에 절대 배치한다: 여백이 그 자리를 다시 옮기지 않게 */
+.print-page .print-body > .kdoc-content > .tableWrapper {
+  margin-top: 0 !important;
+  margin-bottom: 0 !important;
+}
+:is(.workspace.hwp-metrics .ProseMirror, .kdoc-content.hwp-metrics) :is(td, th) > .tableWrapper:last-child {
+  margin-bottom: calc(var(--cneg-b) - 0.5px);
 }
 /* 줄 높이 고정 문서(PDF)의 그림은 PDF 크기 그대로: 내어쓰기(음수 text-indent)가 있는 줄에서
    max-width: 100% 가 그림을 아주 좁게 줄이는 일이 있다 */

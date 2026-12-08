@@ -203,9 +203,9 @@ export function PageView({ tab, active, hidden = false }: { tab: DocTab; active:
     const z = hfZones(pl.settings, g);
     // 쪽 테두리/배경·바탕쪽: 용지와, 용지를 덮는 쪽 경계 가리개에 같은 그림을 깐다
     const hide = hides.get(k) || '';
-    const paint = pagePaintHtml(pl.settings, g, k, hide);
+    const paint = pagePaintHtml(pl.settings, g, k, hide, pageCount);
     const next = plans[k + 1];
-    const nextPaint = next ? pagePaintHtml(next.settings, next.g, k + 1, hides.get(k + 1) || '') : '';
+    const nextPaint = next ? pagePaintHtml(next.settings, next.g, k + 1, hides.get(k + 1) || '', pageCount) : '';
     pages.push(
       <div key={k} className="paper" style={{ top, left, width: g.W, height: g.H, ...(pageBackgroundStyle(s, k) || {}) }}>
         {paint && <div className="pg-paint-host" dangerouslySetInnerHTML={{ __html: paint }} />}

@@ -1205,7 +1205,8 @@ class KTableView extends TableView {
     t.style.marginLeft = align === 'center' || align === 'right' ? 'auto' : left ? left.toFixed(1) + 'px' : '';
     // 오른쪽 정렬 표는 한글처럼 오른쪽 바깥 여백만큼 본문 끝에서 떨어진다
     t.style.marginRight = align === 'center' ? 'auto' : align === 'right' && om && om[1] ? om[1] + 'px' : '';
-    const gap = typeof node.attrs.hwpGap === 'number' && node.attrs.hwpGap > 0 && node.attrs.hwpGap < 4000 ? node.attrs.hwpGap : 0;
+    // 음수: 칸 안에서 빈 문단의 줄을 덮고 놓인 표 (한글은 표를 문단 위쪽에 놓는다: 문단이 차지한 높이만큼 끌어올린다)
+    const gap = typeof node.attrs.hwpGap === 'number' && node.attrs.hwpGap > -2000 && node.attrs.hwpGap < 4000 ? node.attrs.hwpGap : 0;
     t.style.marginTop = (om && om[2]) || gap ? ((om ? om[2] : 0) + gap).toFixed(2) + 'px' : '';
     // 표가 이어지는 쪽에서의 위 바깥 여백 (되풀이하는 제목 줄·여는 선의 자리: 세로 오프셋과 칸 안 간격은 첫 쪽에서만 든다)
     const vOff = typeof node.attrs.hwpVOff === 'number' && node.attrs.hwpVOff > 0 ? node.attrs.hwpVOff : 0;
@@ -1214,6 +1215,9 @@ class KTableView extends TableView {
     // 한글 문서의 칸 안에서 표 하나뿐인 문단: 그 줄의 아래 간격(hwpAfter)도 표 아래에 둔다
     const after = (om ? om[3] : 0) + (+node.attrs.hwpAfter > 0 ? +node.attrs.hwpAfter : 0);
     t.style.marginBottom = after ? Math.round(after * 100) / 100 + 'px' : '';
+    // 한글이 적어 둔 자리(hwpTop) 없이 흐르는 표: 바깥 테두리 절반만큼 당긴다 (editor.css). 자리가 있는 표는 쪽 나누기가 맞춘다
+    if (typeof node.attrs.hwpTop === 'number') (this.dom as HTMLElement).removeAttribute('data-flow');
+    else (this.dom as HTMLElement).setAttribute('data-flow', '');
   }
 }
 
@@ -1286,7 +1290,7 @@ export const KTable = Table.extend({
       hwpTop: { default: null, parseHTML: () => null, renderHTML: () => ({}) },
       hwpSeq: { default: null, parseHTML: () => null, renderHTML: () => ({}) },
       hwpLen: { default: null, parseHTML: () => null, renderHTML: () => ({}) },
-      /** 칸·글상자 안에서 앞 블록과 더 벌어진 간격(px): 표가 놓인 문단의 위 간격 등 (화면 전용) */
+      /** 칸·글상자 안에서 앞 블록과 더 벌어진 간격(px): 표가 놓인 문단의 위 간격 등. 음수면 앞 문단의 줄을 덮도록 끌어올린다 (화면 전용) */
       hwpGap: { default: null, parseHTML: () => null, renderHTML: () => ({}) },
       /** 원본 보존형 저장 (formats/hwpBase.ts): 표가 놓인 문단의 원본 줄 정보·글자 수. 표를 고치면 지운다 (hwpKeep) */
       hwpSeg: { default: null, parseHTML: () => null, renderHTML: () => ({}) },
@@ -1300,6 +1304,8 @@ export const KTable = Table.extend({
       hwpPr: { default: null, parseHTML: () => null, renderHTML: () => ({}) },
       /** 원본 보존형 저장: 한글 표의 원본 크기 [폭, 높이] (HWPUNIT). 표 안을 고치면 지운다 (hwpKeep) */
       hwpSz: { default: null, parseHTML: () => null, renderHTML: () => ({}) },
+      /** 한글이 적어 둔 표 높이 (px, 쪽에 걸친 표는 첫 쪽 몫). 쪽 나누기가 '한글에서는 이 쪽에 들어간 표'를 가리는 데 쓴다 (화면 전용) */
+      hwpH: { default: null, parseHTML: () => null, renderHTML: () => ({}) },
       /** 위 바깥 여백에 더해 둔 세로 오프셋(px: 떠 있는 표가 문단에서 떨어진 거리). 표가 이어지는 쪽에서는 들지 않는다 (화면 전용) */
       hwpVOff: { default: null, parseHTML: () => null, renderHTML: () => ({}) },
       /** 한글의 '쪽 경계에서': cell(셀 단위로 나눔: 칸 안에서도 나눈다) · row(나눔: 줄 단위) · none(나누지 않음) */
@@ -1356,9 +1362,10 @@ export const KTable = Table.extend({
   },
   // 열/행 크기 조절은 tableResize 확장이 맡는다 (여백선 스냅). NodeView 는 직접 연결.
   addNodeView() {
-    return ({ node, editor }) => new KTableView(node, 4, editor.view) as any;
+    // 최소 열 폭 1px: 한글 표에는 합친 칸 때문에 생긴 아주 좁은 열(1~4px)이 있다. 4px 로 올려 그리면 그 열에 걸친 칸이 그만큼 넓어진다 (d107)
+    return ({ node, editor }) => new KTableView(node, 1, editor.view) as any;
   },
-}).configure({ resizable: false, cellMinWidth: 4, allowTableNodeSelection: true });
+}).configure({ resizable: false, cellMinWidth: 1, allowTableNodeSelection: true });
 
 // ---------------- 탭 키 / 수정(겹쳐쓰기) 모드 ----------------
 const overwriteKey = new PluginKey('overwrite');

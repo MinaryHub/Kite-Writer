@@ -1,4 +1,4 @@
-import { LineSegStats, applyZoneBorder, cellContentNeed, dropHwpLayout, wrapFromHw, bodyPxOf, floatOverhang, floatTableX, flowPicturePara, headMark, indentByBlanks, indentByPara, leftOnPrevPage, markCellTrail, placeTableThenText, sideBySide, staleImageLine, tableThenText, type FloatHw, type ParaHead } from '../hwpLayout';
+import { LineSegStats, applyZoneBorder, captionInLine, cellContentNeed, coveredLineLift, lineRestarts, pageAnchoredTop, dropHwpLayout, wrapFromHw, bodyPxOf, floatOverhang, floatTableX, flowPicturePara, headMark, indentByBlanks, indentByPara, leftOnPrevPage, markCellTrail, placeTableThenText, sideBySide, staleImageLine, tableThenText, type FloatHw, type ObjPos, type ParaHead } from '../hwpLayout';
 import { cleanLook, type PicLook } from '../picLook';
 import { olePreview } from '../olePreview';
 import { isMetafileExt, metafileToSvg } from '../metafile';
@@ -7,6 +7,7 @@ import { applyCrossRef } from '../crossRef';
 import { applyFormula, parseFormulaCommand } from '../formula';
 import { chartToSvg } from '../chart';
 import { hwpToLatex } from '../../math/hwpEq';
+import { registerFontSubst } from '../../fontSubst';
 import { attachSnaps, baseKey, digest, hfKey } from '../hwpBase';
 import { paraShapeEl, rawParaXml } from './base';
 import JSZip from 'jszip';
@@ -118,6 +119,8 @@ export interface ParaPr {
   bg?: string | null;
   /** 한글 줄 나눔 단위가 글자 (기본은 어절) */
   breakChar?: boolean;
+  /** 공백 최소값을 뺀 값(%): 줄이 넘칠 때 빈칸을 좁힐 수 있는 한도 (0~75) */
+  condense?: number;
   /** 문단 테두리 */
   border?: ParaBorder | null;
 }
@@ -245,6 +248,11 @@ export function parseHeader(doc: Document): HeaderInfo {
   const hangul = faces.find((f) => attr(f, 'lang') === 'HANGUL') || faces[0];
   const latin = faces.find((f) => attr(f, 'lang') === 'LATIN');
   for (const f of kids(hangul, 'font')) info.fonts.set(attr(f, 'id') || '0', attr(f, 'face') || '');
+  // 저장한 컴퓨터에 없던 글꼴에는 한글이 대신 그린 글꼴이 적혀 있다 (모든 언어 칸)
+  for (const face of faces) for (const f of kids(face, 'font')) {
+    const sub = kid(f, 'substFont');
+    if (sub) registerFontSubst(attr(f, 'face') || '', attr(sub, 'face') || '');
+  }
   const latinFonts = new Map<string, string>();
   for (const f of kids(latin, 'font')) latinFonts.set(attr(f, 'id') || '0', attr(f, 'face') || '');
   const langMap = (lang: string) => {
@@ -393,6 +401,7 @@ export function parseHeader(doc: Document): HeaderInfo {
       // 이름과 달리 한글은 KEEP_WORD 를 '글자' 단위(한글 기본값), BREAK_WORD 를 '어절' 단위로 쓴다
       // (한글이 저장한 줄 위치 lineseg 로 확인: KEEP_WORD 문단은 낱말 중간에서 줄이 바뀐다)
       breakChar: (attr(brk, 'breakNonLatinWord') || 'KEEP_WORD') === 'KEEP_WORD',
+      condense: Math.max(0, Math.min(75, numAttr(pp, 'condense', 0))),
     });
   }
 
@@ -500,6 +509,7 @@ export function paraAttrs(pp: ParaPr | undefined): Record<string, any> {
   if (pp.spaceAfter) a.spaceAfter = round(pp.spaceAfter);
   if (pp.bg) a.paraBg = pp.bg;
   if (pp.breakChar) a.breakChar = true;
+  if (pp.condense) a.condense = pp.condense;
   return a;
 }
 
@@ -700,8 +710,16 @@ export class HwpxConverter {
   private change: { type: 'insertion' | 'deletion'; id: string; author: string; time: number; color: string | null } | null = null;
   /** 한글이 배치해 둔 직전 문단 첫 줄의 세로 위치. 되돌아가면 한글이 새 쪽에 놓은 문단이다 */
   private lastVpos = 0;
+  /** 앞 본문 문단의 마지막 줄이 차지한 높이 (줄 높이 + 줄 아래 간격, HWPUNIT) */
+  private lastAdv = 0;
+  /** 앞 본문 문단의 문단 아래 간격 (HWPUNIT) */
+  private lastAfter = 0;
+  /** 앞 본문 문단에 딸려 그 문단 자리에 놓인 표(자리를 차지하는 문단 기준 표)의 아래 끝 (쪽 안, px. 없으면 0) */
+  private prevFloatEnd = 0;
   private topParas = 0;
   private pageMarks = new HwpPageMarks();
+  /** 탭 마크의 구분 값: 이웃한 탭이 모양이 같아도 한 글자 조각으로 합쳐지지 않게 번갈아 0·1 (합쳐지면 탭 여럿이 한 폭으로 그려진다) */
+  private tabSeq = 0;
   /** 지금 구역의 다단 (한 단이면 null) */
   secCols: Columns | null = null;
   /** 본문 문단의 줄 정보가 형식뿐인지 (다른 프로그램이 쓴 파일) */
@@ -727,6 +745,9 @@ export class HwpxConverter {
   startSection(page: PageSetup | null = null, newPage = false) {
     if (newPage) this.pageNo++;
     this.lastVpos = 0;
+    this.lastAdv = 0;
+    this.lastAfter = 0;
+    this.prevFloatEnd = 0;
     this.topParas = 0;
     this.pageMarks.reset();
     this.secPage = page;
@@ -936,9 +957,12 @@ export class HwpxConverter {
     let newCol = false;
     if (!ctx.inSub) {
       vpos = segEls.length ? numAttr(segEls[0], 'vertpos', 0) : null;
-      if (vpos != null) this.segStats.note(segEls.length, vpos);
+      if (vpos != null) this.segStats.note(segEls.length, vpos, i32Attr(segEls[0], 'vertsize', 0), i32Attr(segEls[0], 'spacing', 0));
       const first = this.topParas++ === 0;
-      const reset = !first && !pageBreak && vpos != null && vpos < this.lastVpos;
+      // (앞 문단에 딸린 표가 차지한 자리보다 위에서 시작해도 새 쪽이다: 그 표는 쪽을 넘어 이어졌을 수 있다)
+      // 다만 앞 문단의 줄 바로 아래에 이어진 문단은 같은 쪽이다: 그 표는 한글이 다른 데(앞 쪽 끝)에 놓아 이 자리를 차지하지 않았다 (d130)
+      const flows = vpos != null && Math.abs(vpos - (this.lastVpos + this.lastAdv + this.lastAfter + Math.round(pp.spaceBefore * 100))) <= 150;
+      const reset = !first && !pageBreak && vpos != null && (lineRestarts(vpos, this.lastVpos, this.lastAdv) || (this.prevFloatEnd > 0 && !flows && hwpToPx(vpos) < this.prevFloatEnd - 4));
       // 다단 정의: 구역의 첫 문단에 있으면 그 구역의 다단, 그 밖에는 '다단 설정 나누기' (여기서부터 새 다단)
       const colPr = findColPr(p);
       const cols = colPr ? columnsOfColPr(colPr, this.pageGeom().bodyW / MM2PX) : null;
@@ -973,7 +997,12 @@ export class HwpxConverter {
         if (numAttr(segEls[i], 'vertpos', 0) < numAttr(segEls[i - 1], 'vertpos', 0)) this.col = this.col < this.colCount - 1 ? this.col + 1 : 0;
       }
       // 다음 문단과는 이 문단 마지막 줄의 세로 위치로 견준다 (여러 줄 문단은 줄 사이에서 쪽이 바뀔 수 있다)
-      if (segEls.length) this.lastVpos = numAttr(segEls[segEls.length - 1], 'vertpos', 0);
+      if (segEls.length) {
+        const ls = segEls[segEls.length - 1];
+        this.lastVpos = numAttr(ls, 'vertpos', 0);
+        this.lastAdv = i32Attr(ls, 'vertsize', 0) + i32Attr(ls, 'spacing', 0);
+        this.lastAfter = Math.round(pp.spaceAfter * 100);
+      }
       if (pageBreak) blocks.push({ type: 'pageBreak' });
       if (zone) blocks.push({ type: 'columnBreak', attrs: { columns: cols, hwp: true } });
       else if (colBreak && !first && !pageBreak) blocks.push({ type: 'columnBreak', attrs: { hwp: true } });
@@ -981,6 +1010,9 @@ export class HwpxConverter {
     }
     /** 앞 문단이 끝난 자리 (새 쪽·새 단이면 맨 위) */
     const prevEnd = hwpPage || pageBreak || newCol ? 0 : this.prevEndV;
+    /** 앞 문단에 딸린 표의 아래 끝 (이 문단을 읽기 전의 값) */
+    const prevFloat = ctx.inSub ? 0 : this.prevFloatEnd;
+    if (!ctx.inSub) this.prevFloatEnd = 0;
     if (!ctx.inSub && segV.length) {
       const l = segV[segV.length - 1];
       this.prevEndV = l[0] + l[1] + l[2];
@@ -990,12 +1022,13 @@ export class HwpxConverter {
      * 한글 판에 따라 빈 문단의 줄을 개체 아래로 밀기도 하고(2018) 제자리에 둔 채 개체가 덮기도 하므로(2014),
      * 첫 줄이 앞 문단 끝에서 개체 높이만큼 떨어져 있는지로 가린다
      */
-    const pushed = (h: number, omB: number, vOff: number): boolean => {
+    const pushed = (h: number, omB: number, vOff: number, omT = 0): boolean => {
       if (!segV.length || vOff >= Math.max(4, segV[0][1])) return false;
       const v0 = segV[0][0];
       if (ctx.inSub) return v0 >= h + omB - 1;
-      // 새 쪽으로 넘어온 문단: 쪽 맨 위가 아니면 앞 쪽에서 시작한 개체에 밀려 내려온 것
-      if (hwpPage) return v0 > 4;
+      // 새 쪽으로 넘어온 문단: 쪽 맨 위가 아니면 개체에 밀려 내려온 것. 다만 앞 문단에 딸린 표가 쪽을 넘어와 이 쪽 위쪽을 차지했을 수
+      // 있으면, 줄이 꼭 이 개체 높이만큼 내려와 있을 때만 이 개체가 민 것이다 (아니면 줄은 넘어온 표 아래에 있고 개체가 그 줄을 덮는다)
+      if (hwpPage) return v0 > 4 && (!(prevFloat > 0) || v0 <= h + omB + omT + pp.spaceBefore * PT2PX + 3);
       return h > 4 && v0 - prevEnd >= 0.9 * h - 1;
     };
     let inline: JNode[] = [];
@@ -1047,7 +1080,9 @@ export class HwpxConverter {
             const tpos = kid(child, 'pos');
             if (attr(tpos, 'treatAsChar') !== '1') {
               // 떠 있는 표: 문단 정렬이 아니라 개체의 가로 기준·맞춤을 따른다
-              floatTableX(t, { hAl: attr(tpos, 'horzAlign') || 'LEFT', hRel: attr(tpos, 'horzRelTo') || 'COLUMN', hOff: hwpToPt(i32Attr(tpos, 'horzOffset', 0)) }, pp, ctx.inSub ? 0 : this.pageGeom().ml / PT2PX);
+              const pg = ctx.inSub ? null : this.pageGeom();
+              const hRel = attr(tpos, 'horzRelTo') || 'COLUMN';
+              floatTableX(t, { hAl: attr(tpos, 'horzAlign') || 'LEFT', hRel, hOff: hwpToPt(i32Attr(tpos, 'horzOffset', 0)) }, pp, pg ? pg.ml / PT2PX : 0, pg ? { refW: (hRel === 'PAPER' ? pg.W : pg.bodyW) / PT2PX, w: hwpToPx(objSize(child).w) / PT2PX } : undefined);
             } else if (pAttrs.textAlign === 'center' || pAttrs.textAlign === 'right') t.attrs = { ...t.attrs, align: pAttrs.textAlign };
             else indentByPara(t, pp);
             const cap = this.caption(child);
@@ -1076,7 +1111,7 @@ export class HwpxConverter {
                 // 표는 앞 쪽 끝에 남고 글만 새 쪽으로 넘어왔다: 표를 글 앞에 흐르게 둔다 (앞 블록 바로 뒤)
                 t.attrs = { ...t.attrs, hwpAnchor: 'next', hwpPos, hwpSeg: [] };
                 before.push(...tb);
-              } else if (pushed(tH, tOmB, tOff)) {
+              } else if (pushed(tH, tOmB, tOff, omT)) {
                 t.attrs = { ...t.attrs, hwpAnchor: 'next', hwpPos, hwpSeg: [] };
                 before.push(...tb);
                 leadTables.push({ node: t, h: tH, omB: tOmB, omT });
@@ -1085,9 +1120,26 @@ export class HwpxConverter {
                 t.attrs = { ...t.attrs, hwpAnchor: 'prev', hwpPos, hwpSeg: [] };
                 after.push(...tb);
                 const rel = ctx.inSub ? 'PARA' : attr(tpos, 'vertRelTo') || 'PARA';
-                if (attr(tpos, 'vertAlign') === 'TOP' || !attr(tpos, 'vertAlign'))
-                  tableTops.set(t, rel === 'PARA' ? Math.max(0, segV[0][0] - pp.spaceBefore * PT2PX) + tOff + omT : rel === 'PAPER' ? tOff + omT - this.pageGeom().mt : tOff + omT);
+                const vAl = attr(tpos, 'vertAlign') === 'CENTER' ? 'CENTER' : attr(tpos, 'vertAlign') === 'BOTTOM' ? 'BOTTOM' : 'TOP';
+                const op: ObjPos = { inline: false, wrap: twrap === 'SQUARE' ? 'SQUARE' : 'TOP_AND_BOTTOM', vRel: rel === 'PAPER' ? 'PAPER' : rel === 'PARA' ? 'PARA' : 'PAGE', hRel: 'PARA', vAl, hAl: 'LEFT', vOff: tOff, hOff: 0, w: 0, h: tH, omT, omB: tOmB };
+                if (vAl === 'TOP') tableTops.set(t, rel === 'PARA' ? Math.max(0, segV[0][0] - pp.spaceBefore * PT2PX) + tOff + omT : rel === 'PAPER' ? tOff + omT - this.pageGeom().mt : tOff + omT);
+                // 쪽·종이의 아래(가운데)에 맞춘 표 (공문 양식의 결재란 등)
+                else if (rel !== 'PARA') tableTops.set(t, pageAnchoredTop(op, rel, this.pageGeom()));
+                // 칸 안에서 빈 문단의 줄을 덮고 놓인 표: 문단이 차지한 높이만큼 끌어올린다
+                if (!ctx.inSub && rel === 'PARA' && vAl === 'TOP' && op.wrap === 'TOP_AND_BOTTOM') this.prevFloatEnd = Math.max(this.prevFloatEnd, Math.max(0, segV[0][0] - pp.spaceBefore * PT2PX) + tOff + omT + tH + tOmB);
+                if (ctx.inSub) {
+                  const up = coveredLineLift(segV, op, pp, hasText);
+                  if (up) t.attrs = { ...t.attrs, hwpGap: up };
+                }
               }
+            } else if (!segV.length && !ctx.inSub && tpos && attr(tpos, 'treatAsChar') !== '1' && (attr(tpos, 'vertRelTo') === 'PAGE' || attr(tpos, 'vertRelTo') === 'PAPER') && (attr(tpos, 'vertAlign') === 'BOTTOM' || attr(tpos, 'vertAlign') === 'CENTER')) {
+              // 줄 정보가 없는 문단(한글이 배치하지 않은 파일): 쪽·종이의 아래나 가운데에 맞춘 표는 줄과 상관없이 자리가 정해진다
+              // (공문의 결재란·직인). 그 밖의 표는 흐름 안에 둔다
+              const rel = attr(tpos, 'vertRelTo') === 'PAPER' ? 'PAPER' : 'PAGE';
+              const op: ObjPos = { inline: false, wrap: 'TOP_AND_BOTTOM', vRel: rel, hRel: 'PARA', vAl: attr(tpos, 'vertAlign') === 'CENTER' ? 'CENTER' : 'BOTTOM', hAl: 'LEFT', vOff: hwpToPx(i32Attr(tpos, 'vertOffset', 0)), hOff: 0, w: 0, h: hwpToPx(objSize(child).h), omT: hwpToPx(numAttr(kid(child, 'outMargin'), 'top', 0)), omB: hwpToPx(numAttr(kid(child, 'outMargin'), 'bottom', 0)) };
+              t.attrs = { ...t.attrs, hwpAnchor: 'prev', hwpPos, hwpSeg: [] };
+              after.push(...tb);
+              tableTops.set(t, pageAnchoredTop(op, rel, this.pageGeom()));
             } else {
               flush();
               blocks.push(...tb);
@@ -1347,6 +1399,8 @@ export class HwpxConverter {
         lead = paras[0];
       }
       for (const [t, top] of tableTops) if (top > -1) t.attrs = { ...t.attrs, hwpTop: r2(Math.max(0, top)) };
+      // 글자처럼 취급하는 그림의 캡션은 그림과 한 줄 상자에 있다: 줄 자리를 그렇게 고쳐 단다 (위 캡션이면 그 문단이 묶음의 첫 블록)
+      lead = captionInLine([...before, ...paras, ...after], captions) || lead;
       const group = placeCaptions([...blocks.filter(isBreak), ...before, ...paras, ...after], captions);
       if (this.pageHide) {
         const first = group.find((b) => !isBreak(b));
@@ -1369,6 +1423,7 @@ export class HwpxConverter {
       this.pageMarks.mark(lead || group.find((b) => !isBreak(b)), vpos, hwpPage);
       return group;
     }
+    captionInLine([...before, ...paras, ...after], captions);
     return placeCaptions([...before, ...paras, ...after], captions);
   }
 
@@ -1404,6 +1459,7 @@ export class HwpxConverter {
       return;
     }
     (cap.top ? captions.before : captions.after).push(...cap.blocks);
+    captions.gap = hwpToPx(numAttr(kid(el, 'caption'), 'gap', 850));
   }
 
   /** 글자 모양 표시 + 지금 읽는 변경 내용(넣음·지움) 표시 */
@@ -1435,7 +1491,7 @@ export class HwpxConverter {
           const tw = numAttr(el, 'width', 0);
           const n = textNode('\t', [
             ...this.textMarks(cp),
-            { type: 'tab', attrs: { width: tw > 0 ? Math.round(hwpToPx(tw) * 100) / 100 : null, leader: numAttr(el, 'leader', 0), type: numAttr(el, 'type', 0) } },
+            { type: 'tab', attrs: { width: tw > 0 ? Math.round(hwpToPx(tw) * 100) / 100 : null, leader: numAttr(el, 'leader', 0), type: numAttr(el, 'type', 0), k: this.tabSeq++ & 1 } },
           ]);
           if (n) inline.push(n);
           break;
@@ -2020,82 +2076,28 @@ export class HwpxConverter {
    * 글은 양식 글자 모양(formCharPr)과 글자색(foreColor)으로
    */
   private formNode(el: Element): JNode | null {
-    const name = localName(el);
     const sz = objSize(el);
-    const w = r2(hwpToPx(sz.w));
-    const h = r2(hwpToPx(sz.h));
-    if (!(w > 2) || !(h > 2) || w > 4000 || h > 4000) return null;
-    const fore = normColor(attr(el, 'foreColor')) || '#000000';
-    const back = normColor(attr(el, 'backColor')) || '#FFFFFF';
-    const cp = this.h.charPrs.get(attr(kid(el, 'formCharPr'), 'charPrIDRef') || '0');
-    const at = (x: number, y: number): Mat => [1, 0, 0, 1, r2(x), r2(y)];
-    const items: ShapeItem[] = [];
-    const rect = (x: number, y: number, rw: number, rh: number, fc: string | null, sc: string | null = null) => items.push({ k: 'rect', m: at(x, y), w: rw, h: rh, fc, sc, ...(sc ? { sw: 1 } : {}) });
-    const line = (pts: number[], sc: string) => items.push({ k: 'poly', m: at(0, 0), w, h, p: pts.map(r2), sc, sw: 1, fc: null });
-    /** 입체 테두리: 볼록(raised)이면 위·왼쪽이 밝고 아래·오른쪽이 어둡다 */
-    const bevel = (x: number, y: number, bw: number, bh: number, raised: boolean) => {
-      const lt = raised ? '#FFFFFF' : '#808080';
-      const rb = raised ? '#808080' : '#FFFFFF';
-      line([x + 0.5, y + bh - 0.5, x + 0.5, y + 0.5, x + bw - 0.5, y + 0.5], lt);
-      line([x + 0.5, y + bh - 0.5, x + bw - 0.5, y + bh - 0.5, x + bw - 0.5, y + 0.5], rb);
-    };
-    const text = (t: string, x: number, align: 'left' | 'center' | 'right') => {
-      if (!t) return;
-      const marks = charMarks(cp).filter((m) => m.type !== 'highlight');
-      const ts = marks.find((m) => m.type === 'textStyle');
-      if (ts) ts.attrs = { ...ts.attrs, color: fore };
-      else marks.push({ type: 'textStyle', attrs: { color: fore } });
-      const tn = textNode(t, marks);
-      if (!tn) return;
-      items.push({ k: 'text', m: at(x, 0), w: Math.max(1, w - x), h, content: [paragraph({ textAlign: align, lineHeight: '1' }, [tn])], pad: [0, 2, 0, 2], va: 'middle' });
-    };
-    const checked = attr(el, 'value') === 'CHECKED';
-    if (name === 'btn') {
-      rect(0, 0, w, h, back);
-      bevel(0, 0, w, h, true);
-      text(attr(el, 'caption') || '', 0, 'center');
-    } else if (name === 'checkBtn' || name === 'radioBtn') {
-      if (attr(el, 'backStyle') !== 'TRANSPARENT' && back !== '#FFFFFF') rect(0, 0, w, h, back);
-      const bs = Math.min(13, h - 2);
-      const by = (h - bs) / 2;
-      if (name === 'checkBtn') {
-        rect(1, by, bs, bs, '#FFFFFF', '#333333');
-        if (checked) line([3.5, by + bs * 0.5, 1 + bs * 0.42, by + bs - 3, bs - 1, by + 3], '#000000');
-      } else {
-        items.push({ k: 'ellipse', m: at(1, by), w: bs, h: bs, fc: '#FFFFFF', sc: '#808080', sw: 1 });
-        if (checked) items.push({ k: 'ellipse', m: at(1 + bs * 0.32, by + bs * 0.32), w: bs * 0.36, h: bs * 0.36, fc: '#000000', sc: null });
-      }
-      text(attr(el, 'caption') || '', bs + 3, 'left');
-    } else if (name === 'comboBox' || name === 'listBox') {
-      rect(0, 0, w, h, back);
-      bevel(0, 0, w, h, false);
-      const sel = attr(el, 'selectedValue') || '';
-      const itemsEls = kids(el, 'listItem');
-      const shown = itemsEls.find((li) => attr(li, 'value') === sel && sel) || null;
-      const label = shown ? attr(shown, 'displayText') || '' : sel;
-      if (name === 'comboBox') {
-        // 내림 단추: 오른쪽 끝의 볼록한 단추와 검은 세모
-        const bw = Math.min(w / 3, h * 1.25);
-        const bx = w - bw - 1;
-        rect(bx, 1, bw, h - 2, '#F0F0F0');
-        bevel(bx, 1, bw, h - 2, true);
-        const cx = bx + bw / 2;
-        const cy = h / 2;
-        items.push({ k: 'poly', m: at(0, 0), w, h, p: [cx - 3.5, cy - 2, cx + 3.5, cy - 2, cx, cy + 2].map(r2), z: true, fc: '#000000', sc: null });
-        const t0 = items.length;
-        text(label, 0, 'left');
-        if (items.length > t0) items[items.length - 1].w = Math.max(1, bx);
-      } else text(label || (itemsEls[0] ? attr(itemsEls[0], 'displayText') || '' : ''), 0, 'left');
-    } else if (name === 'edit') {
-      rect(0, 0, w, h, back);
-      bevel(0, 0, w, h, false);
-      const raw = kid(el, 'text')?.textContent || '';
-      const pw = attr(el, 'passwordChar') || '';
-      const al = attr(el, 'alignText');
-      text(pw && raw ? pw.charAt(0).repeat(Array.from(raw).length) : raw, 0, al === 'CENTER' ? 'center' : al === 'RIGHT' ? 'right' : 'left');
-    }
-    if (!items.length) return null;
-    return { type: 'shape', attrs: { width: w, height: h, d: { items } } };
+    const itemsEls = kids(el, 'listItem');
+    const sel = attr(el, 'selectedValue') || '';
+    const shown = itemsEls.find((li) => attr(li, 'value') === sel && sel) || null;
+    const al = attr(el, 'alignText');
+    return formShape(
+      {
+        kind: localName(el) as FormDesc['kind'],
+        w: hwpToPx(sz.w),
+        h: hwpToPx(sz.h),
+        fore: normColor(attr(el, 'foreColor')) || '#000000',
+        back: normColor(attr(el, 'backColor')) || '#FFFFFF',
+        transparent: attr(el, 'backStyle') === 'TRANSPARENT',
+        caption: attr(el, 'caption') || '',
+        checked: attr(el, 'value') === 'CHECKED',
+        label: shown ? attr(shown, 'displayText') || '' : sel || (itemsEls[0] && localName(el) === 'listBox' ? attr(itemsEls[0], 'displayText') || '' : ''),
+        text: kid(el, 'text')?.textContent || '',
+        password: attr(el, 'passwordChar') || '',
+        align: al === 'CENTER' ? 'center' : al === 'RIGHT' ? 'right' : 'left',
+      },
+      this.h.charPrs.get(attr(kid(el, 'formCharPr'), 'charPrIDRef') || '0'),
+    );
   }
 
   /** 글상자 등 도형 → 글상자 노드 (크기·테두리·배경을 가진 상자 안의 문단) */
@@ -2680,4 +2682,108 @@ export function applyPageNumStyle(settings: DocSettings, cp: CharPr | undefined)
 
 function dedupe(a: string[]) {
   return [...new Set(a)].slice(0, 20);
+}
+
+
+/** 양식 개체 하나 (HWPX 요소·HWP 양식 레코드에서 읽은 값) */
+export interface FormDesc {
+  kind: 'btn' | 'checkBtn' | 'radioBtn' | 'comboBox' | 'edit' | 'listBox';
+  /** 크기 (px) */
+  w: number;
+  h: number;
+  fore: string;
+  back: string;
+  /** 배경 없음 (선택 상자·라디오 단추) */
+  transparent: boolean;
+  /** 단추·선택 상자의 글 */
+  caption: string;
+  checked: boolean;
+  /** 콤보 상자·목록 상자에 보이는 항목 */
+  label: string;
+  /** 입력 상자의 글 */
+  text: string;
+  password: string;
+  align: 'left' | 'center' | 'right';
+}
+
+/**
+ * 양식 개체(명령 단추·선택 상자·라디오 단추·콤보 상자·입력 상자·목록 상자) → 한글(윈도 기본 모양)처럼 그린 도형.
+ * 단추는 볼록한 입체 테두리, 입력 칸은 오목한 테두리, 선택 상자·라디오 단추는 왼쪽의 작은 네모·동그라미와 글.
+ * 글은 양식 글자 모양(cp)과 글자색(fore)으로
+ */
+export function formShape(f: FormDesc, cp: CharPr | undefined): JNode | null {
+  {
+    const name = f.kind;
+    const w = r2(f.w);
+    const h = r2(f.h);
+    if (!(w > 2) || !(h > 2) || w > 4000 || h > 4000) return null;
+    const fore = f.fore;
+    const back = f.back;
+    const at = (x: number, y: number): Mat => [1, 0, 0, 1, r2(x), r2(y)];
+    const items: ShapeItem[] = [];
+    const rect = (x: number, y: number, rw: number, rh: number, fc: string | null, sc: string | null = null) => items.push({ k: 'rect', m: at(x, y), w: rw, h: rh, fc, sc, ...(sc ? { sw: 1 } : {}) });
+    const line = (pts: number[], sc: string) => items.push({ k: 'poly', m: at(0, 0), w, h, p: pts.map(r2), sc, sw: 1, fc: null });
+    /** 입체 테두리: 볼록(raised)이면 위·왼쪽이 밝고 아래·오른쪽이 어둡다 */
+    const bevel = (x: number, y: number, bw: number, bh: number, raised: boolean) => {
+      const lt = raised ? '#FFFFFF' : '#808080';
+      const rb = raised ? '#808080' : '#FFFFFF';
+      line([x + 0.5, y + bh - 0.5, x + 0.5, y + 0.5, x + bw - 0.5, y + 0.5], lt);
+      line([x + 0.5, y + bh - 0.5, x + bw - 0.5, y + bh - 0.5, x + bw - 0.5, y + 0.5], rb);
+    };
+    const text = (t: string, x: number, align: 'left' | 'center' | 'right') => {
+      if (!t) return;
+      const marks = charMarks(cp).filter((m) => m.type !== 'highlight');
+      const ts = marks.find((m) => m.type === 'textStyle');
+      if (ts) ts.attrs = { ...ts.attrs, color: fore };
+      else marks.push({ type: 'textStyle', attrs: { color: fore } });
+      const tn = textNode(t, marks);
+      if (!tn) return;
+      items.push({ k: 'text', m: at(x, 0), w: Math.max(1, w - x), h, content: [paragraph({ textAlign: align, lineHeight: '1' }, [tn])], pad: [0, 2, 0, 2], va: 'middle' });
+    };
+    const checked = f.checked;
+    // 단추·선택 상자의 글은 윈도 컨트롤 글: '&&' 는 '&' 하나, 홀로 쓴 '&' 는 단축키 표시라 보이지 않는다
+    const caption = f.caption.replace(/&(&?)/g, '$1');
+    if (name === 'btn') {
+      rect(0, 0, w, h, back);
+      bevel(0, 0, w, h, true);
+      text(caption, 0, 'center');
+    } else if (name === 'checkBtn' || name === 'radioBtn') {
+      if (!f.transparent && back !== '#FFFFFF') rect(0, 0, w, h, back);
+      const bs = Math.min(13, h - 2);
+      const by = (h - bs) / 2;
+      if (name === 'checkBtn') {
+        rect(1, by, bs, bs, '#FFFFFF', '#333333');
+        if (checked) line([3.5, by + bs * 0.5, 1 + bs * 0.42, by + bs - 3, bs - 1, by + 3], '#000000');
+      } else {
+        items.push({ k: 'ellipse', m: at(1, by), w: bs, h: bs, fc: '#FFFFFF', sc: '#808080', sw: 1 });
+        if (checked) items.push({ k: 'ellipse', m: at(1 + bs * 0.32, by + bs * 0.32), w: bs * 0.36, h: bs * 0.36, fc: '#000000', sc: null });
+      }
+      text(caption, bs + 3, 'left');
+    } else if (name === 'comboBox' || name === 'listBox') {
+      rect(0, 0, w, h, back);
+      bevel(0, 0, w, h, false);
+      const label = f.label;
+      if (name === 'comboBox') {
+        // 내림 단추: 오른쪽 끝의 볼록한 단추와 검은 세모
+        const bw = Math.min(w / 3, h * 1.25);
+        const bx = w - bw - 1;
+        rect(bx, 1, bw, h - 2, '#F0F0F0');
+        bevel(bx, 1, bw, h - 2, true);
+        const cx = bx + bw / 2;
+        const cy = h / 2;
+        items.push({ k: 'poly', m: at(0, 0), w, h, p: [cx - 3.5, cy - 2, cx + 3.5, cy - 2, cx, cy + 2].map(r2), z: true, fc: '#000000', sc: null });
+        const t0 = items.length;
+        text(label, 0, 'left');
+        if (items.length > t0) items[items.length - 1].w = Math.max(1, bx);
+      } else text(label, 0, 'left');
+    } else if (name === 'edit') {
+      rect(0, 0, w, h, back);
+      bevel(0, 0, w, h, false);
+      const raw = f.text;
+      const pw = f.password;
+      text(pw && raw ? pw.charAt(0).repeat(Array.from(raw).length) : raw, 0, f.align);
+    }
+    if (!items.length) return null;
+    return { type: 'shape', attrs: { width: w, height: h, d: { items } } };
+  }
 }

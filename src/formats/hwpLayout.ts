@@ -202,14 +202,140 @@ export function staleImageLine(para: JNode, segV: number[][]): number {
 }
 
 /**
+ * 쪽·종이의 아래(가운데)에 맞춘 떠 있는 표의 쪽 안 위쪽 (본문 맨 위에서, px): 기준 높이에서 표 높이와 오프셋을 거꾸로 센다.
+ * 공문 양식의 결재란처럼 쪽 맨 아래에 붙여 둔 표 (한글 PDF 로 확인). rel: 세로 기준 (PAPER 종이, 그 밖은 쪽 본문)
+ */
+export function pageAnchoredTop(p: ObjPos, rel: string, g: PageGeomPx): number {
+  const refH = rel === 'PAPER' ? g.H : g.bodyH;
+  const base = rel === 'PAPER' ? -g.mt : 0;
+  return base + (p.vAl === 'CENTER' ? (refH - p.h) / 2 + p.vOff : refH - p.h - p.vOff - p.omB);
+}
+
+/**
+ * 칸·글상자 안에서 자리를 차지하는 문단 기준 표가 문단의 줄을 밀어내지 않고 놓였을 때, 표를 끌어올릴 높이 (음수 px, 해당 없으면 0).
+ * 한글은 빈 문단의 줄을 제자리에 둔 채 표를 '문단 위쪽 + 세로 오프셋'에 놓아 그 줄을 덮는다 (뒤 내용은 표 아래에서 이어진다).
+ * Kite 는 표를 문단 뒤에 흘리므로 문단이 차지한 높이만큼 표가 내려간다: 그만큼 표의 위 여백에서 뺀다 (표의 hwpGap).
+ * 글이 있는 문단은 표가 그 줄들 아래에 놓일 때만 (줄과 겹치는 표는 한글이 열 때 글을 밀어낸다)
+ */
+export function coveredLineLift(segV: number[][], p: ObjPos, pp: ParaBox, hasText: boolean): number {
+  if (!segV.length || p.inline || p.wrap !== 'TOP_AND_BOTTOM' || p.vAl !== 'TOP') return 0;
+  const org = Math.max(0, segV[0][0] - pp.spaceBefore * PT2PX);
+  const l = segV[segV.length - 1];
+  // 표 아래로 밀려난 줄이 있으면 (표가 문단 가운데에 낀다) 해당하지 않는다
+  const tTop = org + p.vOff + p.omT;
+  if (segV.some((s) => s[0] >= tTop + p.h - 0.5)) return 0;
+  if (hasText && tTop < l[0] + l[1] - 1) return 0;
+  const end = l[0] + l[1] + l[2] + (pp.spaceAfter || 0) * PT2PX;
+  const up = org - end;
+  return up < -0.5 && up > -2000 ? r2(up) : 0;
+}
+
+/**
+ * 글자처럼 취급하는 그림의 위·아래 캡션 (그림 하나뿐인 한 줄 문단): 한글은 캡션을 그림과 한 줄 상자에 둔다 — 줄 높이 = 그림 +
+ * 캡션과의 간격 + 캡션 글 (한글 PDF 로 확인). 캡션 문단을 그 줄 뒤(앞)에 따로 세우면 캡션만큼 뒤 내용이 밀려 쪽이 넘어가므로,
+ * 그림 줄의 높이에서 캡션 몫을 덜고 캡션 문단의 줄 자리를 그림 줄에 이어 붙인다 (본문에서는 쪽 안 자리 hwpTop 도 단다).
+ * 줄 높이가 '그림 + 간격 + 캡션'과 맞지 않으면(옆 캡션, 낡은 줄 정보) 그대로 둔다.
+ * blocks: 문단에서 나온 블록들 (줄 자리를 단 뒤), caps: 캡션 문단들 (줄 자리는 캡션 상자 기준), gap: 그림과 캡션 사이 (px).
+ * 돌려주는 값: 위 캡션이면 그 첫 문단 (이 문단 묶음의 첫 블록: 새 쪽 표시를 받는다), 아니면 null.
+ *
+ * 캡션 달린 그림이 줄마다 하나씩 여럿인 문단 (caps.sizes 로 그림마다의 캡션 문단 수를 알 때): 한글은 줄마다 '그림 + 캡션'을
+ * 한 줄 상자에 둔다 (d022 3쪽: 두 그림의 캡션이 각 그림 바로 아래. 한글 PDF 로 확인). 문단을 줄마다 그림 하나인 문단으로 나누고
+ * 그 뒤에 그 그림의 캡션을 붙인다 (blocks 안에서 바꾸고, 캡션 목록은 비운다)
+ */
+export function captionInLine(blocks: JNode[], caps: { before: JNode[]; after: JNode[]; gap?: number; sizes?: { n: number; gap: number }[] }): JNode | null {
+  const top = caps.before.length > 0;
+  const list = top ? caps.before : caps.after;
+  if (!list.length || (caps.before.length && caps.after.length)) return null;
+  const paras = blocks.filter((b) => !isBreakBlock(b) && !b.attrs?.float);
+  const one = paras.length === 1 && paras[0].type === 'paragraph' ? paras[0] : null;
+  const vs = one?.attrs?.hwpVs as number[][] | undefined;
+  const kids = one?.content || [];
+  if (!one || !Array.isArray(vs) || !kids.length || vs.length !== kids.length) return null;
+  if (kids.some((k) => k.type !== 'image' || k.attrs?.float || k.attrs?.pad)) return null;
+  const inBody = typeof one.attrs?.hwpTop === 'number';
+  const sbOf = (b: JNode) => (+b.attrs?.spaceBefore || 0) * PT2PX;
+  const okGap = (g: number | undefined): g is number => g != null && g >= 0 && g < 400;
+  /** 그림 줄 하나(줄 자리 row, 그림 높이 h)와 그 캡션들: 맞으면 고칠 일(함수), 안 맞으면 null */
+  const plan = (row: number[], h: number, capList: JNode[], gapPx: number, owner: JNode, sb: number) => {
+    // 캡션 글의 높이: 마지막 줄의 글자 아래까지
+    let capH = 0;
+    for (const c of capList) {
+      const cv = c.attrs?.hwpVs as number[][] | undefined;
+      if (c.type !== 'paragraph' || !Array.isArray(cv) || !cv.length) return null;
+      const l = cv[cv.length - 1];
+      capH = Math.max(capH, l[0] + l[1]);
+    }
+    const [v0, H, S] = row;
+    const gap = r2(gapPx);
+    const imgH = H - capH - gap;
+    if (!(capH > 0) || Math.abs(imgH - h) > 2) return null;
+    /** 캡션 상자의 위쪽과 그림 줄의 위쪽 */
+    const capTop = top ? v0 : v0 + imgH + gap;
+    const imgTop = top ? v0 + capH + gap : v0;
+    return () => {
+      capList.forEach((c, k) => {
+        const cv = (c.attrs!.hwpVs as number[][]).map((l) => [r2(capTop + l[0]), l[1], l[2], l[3]]);
+        // 캡션의 마지막 줄 아래: 위 캡션은 그림과의 간격, 아래 캡션은 그 줄(그림 줄)의 줄 아래 간격 — 자연 배치로도 뒤 내용이 제자리에 온다
+        if (k === capList.length - 1) cv[cv.length - 1][2] = top ? gap : S;
+        c.attrs = { ...c.attrs, hwpVs: cv, ...(inBody ? { hwpTop: r2(cv[0][0] - sbOf(c)) } : {}) };
+      });
+      owner.attrs = { ...owner.attrs, hwpVs: [[r2(imgTop), r2(imgH), top ? S : gap, r2(imgH * 0.85)]], ...(inBody ? { hwpTop: r2(imgTop - sb) } : {}) };
+    };
+  };
+  if (kids.length === 1) {
+    if (!okGap(caps.gap)) return null;
+    const fix = plan(vs[0], +kids[0].attrs?.height || 0, list, caps.gap, one, sbOf(one));
+    if (!fix) return null;
+    fix();
+    return top ? list[0] : null;
+  }
+  // 줄마다 그림 하나: 줄 시작이 그림마다 (한글이 적은 줄 폭이 있어야 줄을 안다)
+  const sizes = caps.sizes;
+  const lines = one.attrs?.hwpLines as [number, number][] | undefined;
+  if (!sizes || sizes.length !== kids.length || sizes.reduce((s, x) => s + x.n, 0) !== list.length || !sizes.every((x) => x.n > 0 && okGap(x.gap))) return null;
+  if (!Array.isArray(lines) || lines.length !== kids.length || lines.some((l, i) => l[0] !== i)) return null;
+  const at = blocks.indexOf(one);
+  if (at < 0) return null;
+  const { hwpLines: _l, hwpVs: _v, hwpLen: _n, spaceBefore, spaceAfter, textIndent, ...base } = one.attrs!;
+  const fixes: (() => void)[] = [];
+  const out: JNode[] = [];
+  let from = 0;
+  for (let i = 0; i < kids.length; i++) {
+    const last = i === kids.length - 1;
+    // 문단 위 간격·첫 줄 들여쓰기는 첫 문단에만, 아래 간격은 마지막 문단에만
+    const p: JNode = { type: 'paragraph', attrs: { ...base, ...(i === 0 ? { spaceBefore, textIndent } : {}), ...(last ? { spaceAfter } : {}), hwpLines: [[0, lines[i][1]]] }, content: [kids[i]] };
+    const capList = list.slice(from, from + sizes[i].n);
+    from += sizes[i].n;
+    const fix = plan(vs[i], +kids[i].attrs?.height || 0, capList, sizes[i].gap, p, i === 0 ? sbOf(one) : 0);
+    if (!fix) return null;
+    fixes.push(fix);
+    if (top) out.push(...capList, p);
+    else out.push(p, ...capList);
+  }
+  for (const f of fixes) f();
+  blocks.splice(at, 1, ...out);
+  list.length = 0;
+  return top ? out[0] : null;
+}
+
+/**
  * 떠 있는 표(글자처럼 취급하지 않는 표)의 가로 자리: 문단 정렬이 아니라 개체의 가로 기준·맞춤·오프셋을 따른다.
  * 왼쪽 맞춤이면 기준(문단: 문단 왼쪽 여백, 종이: 용지 왼쪽 끝, 쪽·단: 본문 왼쪽)에서 오프셋만큼, 가운데·오른쪽은 표 정렬로.
- * 길이는 pt (marginLeft: 본문 왼쪽 여백)
+ * 길이는 pt (marginLeft: 본문 왼쪽 여백). box(본문의 표만): 기준 폭(쪽·단: 본문 폭, 종이: 용지 폭)과 표 폭 — 가운데·오른쪽 맞춤에
+ * 오프셋이 있으면 그 자리를 왼쪽에서 잰 거리로 바꿔 놓는다 (공문의 직인 표: 쪽 가운데에서 오른쪽으로 띄운다)
  */
-export function floatTableX(table: JNode, p: { hAl: string; hRel: string; hOff: number }, pp: { indentLeft: number }, marginLeft: number) {
+export function floatTableX(table: JNode, p: { hAl: string; hRel: string; hOff: number }, pp: { indentLeft: number }, marginLeft: number, box?: { refW: number; w: number }) {
   if (table.type !== 'table' || table.attrs?.inline) return;
+  const right = p.hAl === 'RIGHT' || p.hAl === 'OUTSIDE';
+  if ((p.hAl === 'CENTER' || right) && box && Math.abs(p.hOff) > 0.5 && box.refW > 0 && box.w > 0 && p.hRel !== 'PARA') {
+    const x = (p.hRel === 'PAPER' ? -marginLeft : 0) + (right ? box.refW - box.w - p.hOff : (box.refW - box.w) / 2 + p.hOff);
+    const a: Record<string, any> = { ...table.attrs, indent: r2(x) };
+    delete a.align;
+    table.attrs = a;
+    return;
+  }
   if (p.hAl === 'CENTER') table.attrs = { ...table.attrs, align: 'center' };
-  else if (p.hAl === 'RIGHT' || p.hAl === 'OUTSIDE') table.attrs = { ...table.attrs, align: 'right' };
+  else if (right) table.attrs = { ...table.attrs, align: 'right' };
   else {
     const pt = (p.hRel === 'PARA' ? pp.indentLeft || 0 : p.hRel === 'PAPER' ? -marginLeft : 0) + p.hOff;
     if (Math.abs(pt) > 0.05 && Math.abs(pt) < 190) table.attrs = { ...table.attrs, indent: r2((+table.attrs?.indent || 0) + pt) };
@@ -284,6 +410,11 @@ export interface LayoutState {
   prevEndV: number;
   /** 본문 블록의 차례 */
   seq: number;
+  /**
+   * 앞 본문 문단에 딸려 그 문단 자리에 놓인 표(자리를 차지하는 문단 기준 표: 문단의 줄을 덮는다)의 아래 끝 (쪽 안, px. 없으면 0).
+   * 다음 문단이 그보다 위에서 시작하면 새 쪽이다 — 표가 쪽을 넘어 이어졌을 수 있다
+   */
+  prevFloatEnd?: number;
 }
 
 /** 한글 문서에 적힌 개체 자리 (저장할 때 그대로 되돌려 쓴다): 본문과의 배치, 세로·가로 기준과 맞춤, 오프셋·바깥 여백(HWPUNIT) */
@@ -316,6 +447,8 @@ export class ParaLayout {
   private leadTables: { node: JNode; h: number; omB: number; omT: number }[] = [];
   private tableTops = new Map<JNode, number>();
   private prevEnd: number;
+  /** 앞 문단에 딸린 표의 아래 끝 (LayoutState.prevFloatEnd: 이 문단을 읽기 전의 값) */
+  private prevFloat = 0;
 
   constructor(
     /** 줄마다 [줄 위쪽, 줄 높이, 줄 아래 간격, 기준선] (px) */
@@ -337,6 +470,10 @@ export class ParaLayout {
     },
   ) {
     this.prevEnd = o.hwpPage || o.pageBreak ? 0 : o.state.prevEndV;
+    if (!o.inSub) {
+      this.prevFloat = o.state.prevFloatEnd || 0;
+      o.state.prevFloatEnd = 0;
+    }
     if (!o.inSub && segV.length) {
       const l = segV[segV.length - 1];
       o.state.prevEndV = l[0] + l[1] + l[2];
@@ -347,12 +484,14 @@ export class ParaLayout {
    * 자리를 차지하는 개체가 이 문단의 첫 줄을 아래로 밀어냈는가. 한글 판에 따라 빈 문단의 줄을 개체 아래로 밀기도 하고
    * 제자리에 둔 채 개체가 덮기도 하므로, 첫 줄이 앞 문단 끝에서 개체 높이만큼 떨어져 있는지로 가린다
    */
-  pushed(h: number, omB: number, vOff: number): boolean {
+  pushed(h: number, omB: number, vOff: number, omT = 0): boolean {
     const segV = this.segV;
     if (!segV.length || vOff >= Math.max(4, segV[0][1])) return false;
     const v0 = segV[0][0];
     if (this.o.inSub) return v0 >= h + omB - 1;
-    if (this.o.hwpPage) return v0 > 4;
+    // 새 쪽으로 넘어온 문단: 쪽 맨 위가 아니면 개체에 밀려 내려온 것. 다만 앞 문단에 딸린 표가 쪽을 넘어와 이 쪽 위쪽을 차지했을 수
+    // 있으면, 줄이 꼭 이 개체 높이만큼 내려와 있을 때만 이 개체가 민 것이다 (아니면 줄은 넘어온 표 아래에 있고 개체가 그 줄을 덮는다)
+    if (this.o.hwpPage) return v0 > 4 && (!(this.prevFloat > 0) || v0 <= h + omB + omT + this.o.pp.spaceBefore * PT2PX + 3);
     return h > 4 && v0 - this.prevEnd >= 0.9 * h - 1;
   }
 
@@ -415,13 +554,21 @@ export class ParaLayout {
    * 줄 정보가 없거나 글자처럼 취급하는 표면 false (부르는 쪽이 흐름 안에 놓는다)
    */
   placeTable(blocks: JNode[], table: JNode, p: ObjPos): boolean {
-    if (!this.segV.length || p.inline) return false;
+    if (p.inline) return false;
+    if (!this.segV.length) {
+      // 줄 정보가 없는 문단(한글이 배치하지 않은 파일): 쪽·종이의 아래나 가운데에 맞춘 표는 줄과 상관없이 자리가 정해진다
+      // (공문의 결재란·직인: 쪽 아래에 맞춘 표). 그 밖의 표는 흐름 안에 둔다
+      if (this.o.inSub || p.vRel === 'PARA' || (p.vAl !== 'BOTTOM' && p.vAl !== 'CENTER')) return false;
+      this.after.push(...blocks);
+      this.tableTops.set(table, pageAnchoredTop(p, p.vRel, this.o.geom()));
+      return true;
+    }
     if (leftOnPrevPage(this.segV, p.wrap, this.o.inSub ? 'PARA' : p.vRel, p.vOff, this.o)) {
       // 표는 앞 쪽 끝에 남고 글만 새 쪽으로 넘어왔다: 표를 글 앞에 흐르게 둔다 (앞 블록 바로 뒤)
       this.before.push(...blocks);
       return true;
     }
-    if (this.pushed(p.h, p.omB, p.vOff)) {
+    if (this.pushed(p.h, p.omB, p.vOff, p.omT)) {
       this.before.push(...blocks);
       this.leadTables.push({ node: table, h: p.h, omB: p.omB, omT: p.omT });
     } else {
@@ -430,6 +577,12 @@ export class ParaLayout {
       // 문단 기준: 문단 위 간격 앞에서 잰다 (floatPos 와 같다)
       const org = Math.max(0, this.segV[0][0] - this.o.pp.spaceBefore * PT2PX);
       if (p.vAl === 'TOP') this.tableTops.set(table, rel === 'PARA' ? org + p.vOff + p.omT : rel === 'PAPER' ? p.vOff + p.omT - this.o.geom().mt : p.vOff + p.omT);
+      else if (rel !== 'PARA') this.tableTops.set(table, pageAnchoredTop(p, rel, this.o.geom()));
+      if (!this.o.inSub && rel === 'PARA' && p.vAl === 'TOP' && p.wrap === 'TOP_AND_BOTTOM') this.o.state.prevFloatEnd = Math.max(this.o.state.prevFloatEnd || 0, org + p.vOff + p.omT + p.h + p.omB);
+      if (this.o.inSub) {
+        const up = coveredLineLift(this.segV, p, this.o.pp, !!this.o.hasText);
+        if (up) table.attrs = { ...table.attrs, hwpGap: up };
+      }
     }
     return true;
   }
@@ -723,15 +876,29 @@ export function wrapFromHw(n: JNode, bodyPx: number): JNode {
   return out;
 }
 
+/**
+ * 문단의 첫 줄이 새 쪽(단)에서 시작했는가 — 쪽 나누기 없이 한글이 넘긴 문단. vpos: 첫 줄의 세로 위치, lastVpos·lastAdv: 앞 문단
+ * 마지막 줄의 세로 위치와 그 줄이 차지한 높이(줄 높이 + 줄 아래 간격). 모두 HWPUNIT.
+ * 세로 위치가 되돌아갔거나, 앞 줄이 차지한 자리 안에서 시작하면 새 쪽이다: 쪽보다 큰 표(글자처럼 취급)가 쪽 맨 위의 한 줄을
+ * 차지하고 다음 문단이 다음 쪽 맨 위(같은 세로 위치 0)에서 시작하는 문서가 있다. 줄 간격이 줄 높이를 지운 줄(차지한 높이 0)은
+ * 같은 자리에 겹쳐 놓이므로 해당하지 않는다
+ */
+export function lineRestarts(vpos: number, lastVpos: number, lastAdv: number): boolean {
+  if (vpos < lastVpos) return true;
+  return lastAdv > 0 && vpos < lastVpos + lastAdv - Math.max(200, lastAdv * 0.2);
+}
+
 /** 본문 문단들의 줄 정보가 형식뿐인가: 줄 정보가 있는 문단이 둘 이상인데 모두 '세로 위치 0 인 줄 하나'일 때 */
 export class LineSegStats {
   private paras = 0;
   private zero = 0;
-  /** 본문 문단 하나: 줄 수와 첫 줄의 세로 위치 */
-  note(lines: number, vpos: number) {
+  /** 본문 문단 하나: 줄 수와 첫 줄의 세로 위치, 그 줄의 높이와 줄 아래 간격 (HWPUNIT) */
+  note(lines: number, vpos: number, height = 0, spacing = 0) {
     if (lines < 1) return;
     this.paras++;
-    if (lines === 1 && vpos === 0) this.zero++;
+    // 줄 높이를 줄 간격이 그대로 지운 줄(다음 줄까지 0)은 한글이 놓은 것이다: 종이 기준으로 띄운 표만 든 문단들이 모두 쪽 맨 위의
+    // 높이 없는 줄에 걸려 있는 문서(공고문 양식)가 있다. 형식뿐인 줄 정보는 줄마다 높이를 차지한다
+    if (lines === 1 && vpos === 0 && !(height > 0 && height + spacing <= 0)) this.zero++;
   }
   get fake(): boolean {
     return this.paras >= 2 && this.zero === this.paras;

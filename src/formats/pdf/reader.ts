@@ -234,7 +234,7 @@ async function registerEmbedded(embedded: Map<string, { obj: any; chars: Map<num
   if (typeof document === 'undefined') return [];
   // 가운뎃점 등을 맡는 기호 글꼴: 캔버스로 폭을 재기 전에 올라와 있어야 화면과 폭이 같다
   try {
-    await document.fonts.load("10pt 'kite-sym'", '\u00b7');
+    await Promise.all([document.fonts.load("10pt 'kite-sym'", '\u00b7'), document.fonts.load("10pt 'kite-sub'", '\u2027'), document.fonts.load("10pt 'kite-subd'", '\u2027')]);
   } catch {
     /* 무시 */
   }
