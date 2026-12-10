@@ -11,7 +11,7 @@ import { baseName } from '../../formats/common';
 import { SAVE_FORMATS } from '../../formats';
 import { refreshAuthor } from '../../app/review';
 import { HWP_NOTICE } from '../../appInfo';
-import { openSponsor, openContact, contactAvailable } from '../../support';
+import { openContact, contactAvailable } from '../../support';
 import { Icon } from '../Icon';
 import type { SaveFormatId } from '../../types';
 
@@ -734,9 +734,6 @@ export function AboutDialog({ onClose }: { onClose: () => void }) {
             <Icon name="Mail" size={12} /> 문의
           </button>
         )}
-        <button className="btn small" onClick={() => openSponsor()}>
-          <Icon name="Heart" size={12} color="#e0457b" /> 후원하기
-        </button>
       </div>
       {app.active?.path && <div className="unit">현재 문서: {baseName(app.active.path)}</div>}
     </Modal>

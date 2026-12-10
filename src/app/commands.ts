@@ -11,7 +11,7 @@ import { sniffImageSize } from '../formats/imageUtil';
 import { computeGeom } from '../print';
 import * as review from './review';
 import * as collab from '../collab/session';
-import { openSponsor, openContact, contactAvailable } from '../support';
+import { openContact, contactAvailable } from '../support';
 import { applyLeaderTab, insertToc, updateToc } from './toc';
 import { changeCase, insertTableCaption, insertTextBox, sortParagraphs, tableCalc, tableEqualHeight, tableToText, textToTable } from './editCommands';
 
@@ -643,7 +643,6 @@ export const commands: Record<string, Command> = {
   'tools.mcp': { label: 'AI 앱 연결 (MCP)...', icon: 'Plug', run: () => app.openDialog('mcp') },
   'tools.about': { label: 'Kite 정보', icon: 'Info', run: () => app.openDialog('about') },
   'tools.update': { label: '업데이트 확인...', icon: 'RefreshCw', run: () => void import('../updateFlow').then((m) => m.checkForUpdate(true)) },
-  'tools.sponsor': { label: '후원하기 (GitHub Sponsors)', icon: 'Heart', run: () => openSponsor() },
   'tools.contact': { label: '문의하기...', icon: 'Mail', run: () => openContact(), enabled: () => contactAvailable() },
   'tools.privacyPolicy': { label: '개인정보 처리방침', icon: 'ShieldCheck', run: () => app.openDialog('legal', { kind: 'privacy' }) },
   'tools.licenses': { label: '오픈소스 라이선스', icon: 'FileText', run: () => app.openDialog('legal', { kind: 'licenses' }) },
