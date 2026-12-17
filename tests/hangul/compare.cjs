@@ -18,6 +18,10 @@ const SAVE = process.env.CMP_SAVE || '';
 // (Kite 로 저장한 파일을 한글이 그린 PDF 를 원래 문서의 한글 PDF 와 견준다)
 const PDF_DIR = process.env.CMP_PDF_DIR || '';
 
+// 한글 쪽 그림과 견주기: ref/<문서 이름>/pNNN.gif + pages.txt(전체 쪽 수)가 있으면 (tests/hangul/pageimg.ps1 이 만든다:
+// 한글의 PDF 저장이 안 되는 PC 에서) PDF 대신 그 그림을 기준으로 쓴다. 이때 줄 자리는 견주지 못하고 쪽 수와 그림 어긋남만 잰다
+const REF_DPI = +(process.env.CMP_REF_DPI || 96);
+
 const LOGF = path.join(__dirname, 'cmp.log');
 fs.writeFileSync(LOGF, '');
 const log = (...a) => { fs.appendFileSync(LOGF, a.join(' ') + '\n'); console.log(...a); };
@@ -98,6 +102,16 @@ app.whenReady().then(async () => {
       await page.render({ canvasContext: ctx, viewport: vp, canvas: c }).promise;
       return c;
     };
+    // 한글이 그린 쪽 그림(GIF)을 PDF 쪽과 같은 배율의 캔버스로
+    window.__imgCanvas = async (b64, type, k) => {
+      const bmp = await createImageBitmap(new Blob([__b64(b64)], { type }));
+      const cr = window.__crop;
+      const c = document.createElement('canvas'); c.width = Math.ceil(cr ? cr[2] * k * ${REF_DPI} / 72 : bmp.width * k); c.height = Math.ceil(cr ? cr[3] * k * ${REF_DPI} / 72 : bmp.height * k);
+      const ctx = c.getContext('2d'); ctx.fillStyle = '#fff'; ctx.fillRect(0, 0, c.width, c.height);
+      ctx.imageSmoothingQuality = 'high';
+      ctx.drawImage(bmp, cr ? -cr[0] * k * ${REF_DPI} / 72 : 0, cr ? -cr[1] * k * ${REF_DPI} / 72 : 0, bmp.width * k, bmp.height * k);
+      return c;
+    };
   })()`);
 
   fs.mkdirSync(outDir, { recursive: true });
@@ -161,21 +175,33 @@ app.whenReady().then(async () => {
       fs.writeFileSync(path.join(outDir, name + '.kite.pdf'), pdf);
       // 기준 PDF: hwpcheck.ps1 이 만든 이름(name.hwp.pdf / name.hwpx.pdf)
       const refFile = [name + ext + '.pdf', name + '.hwpx.pdf'].map((f) => path.join(refDir, f)).find((f) => fs.existsSync(f));
-      if (!refFile) { log(name, 'ERROR', '기준 PDF 없음'); continue; }
-      const ref = fs.readFileSync(refFile).toString('base64');
-      const counts = await js(`(async () => { window.__step = 'pdfload'; window.__ref = await __load(${JSON.stringify(ref)}); window.__kite = await __load(${JSON.stringify(pdf.toString('base64'))}); return [__ref.numPages, __kite.numPages]; })()`);
-      const lines = { ref: [], kite: [] };
-      const n = Math.max(counts[0], counts[1]);
+      const imgDir = path.join(refDir, name + ext);
+      const imgMode = !refFile && fs.existsSync(path.join(imgDir, 'pages.txt'));
+      if (!refFile && !imgMode) { log(name, 'ERROR', '기준 PDF 없음'); continue; }
+      const imgOf = (p) => { const f = path.join(imgDir, 'p' + String(p).padStart(3, '0') + '.gif'); return fs.existsSync(f) ? f : null; };
+      let counts, lastImg = 0;
+      if (imgMode) {
+        const total = parseInt(fs.readFileSync(path.join(imgDir, 'pages.txt'), 'utf8').replace(/[^0-9]/g, ''), 10) || 0;
+        while (imgOf(lastImg + 1)) lastImg++;
+        counts = [total, await js(`(async () => { window.__step = 'pdfload'; window.__ref = null; window.__kite = await __load(${JSON.stringify(pdf.toString('base64'))}); return __kite.numPages; })()`)];
+      } else {
+        const ref = fs.readFileSync(refFile).toString('base64');
+        counts = await js(`(async () => { window.__step = 'pdfload'; window.__ref = await __load(${JSON.stringify(ref)}); window.__kite = await __load(${JSON.stringify(pdf.toString('base64'))}); return [__ref.numPages, __kite.numPages]; })()`);
+      }
+      const lines = { ref: [], kite: [], pages: counts };
+      // 그림 기준일 때는 한글이 그림으로 남긴 쪽까지만 견준다 (긴 문서는 앞쪽만 그려 둔다)
+      const n = imgMode ? Math.min(Math.max(counts[0], counts[1]), Math.max(lastImg, counts[0] <= lastImg ? counts[1] : 0)) : Math.max(counts[0], counts[1]);
       for (let p = 1; p <= n; p++) {
         const wantPng = !NO_PNG && (!ONLY_PAGES || ONLY_PAGES.includes(p));
+        const img = imgMode && wantPng && imgOf(p) ? fs.readFileSync(imgOf(p)).toString('base64') : null;
         const r = await js(`(async () => {
           const p = ${p};
           window.__step = 'page ' + p;
-          const a = p <= __ref.numPages ? await __ref.getPage(p) : null;
+          const a = __ref && p <= __ref.numPages ? await __ref.getPage(p) : null;
           const b = p <= __kite.numPages ? await __kite.getPage(p) : null;
           const out = { ref: a ? await __lines(a, __shift) : null, kite: b ? await __lines(b) : null, png: null };
           if (${wantPng}) {
-            const ca = a ? await __canvas(a, ${SCALE}, __shift) : null, cb = b ? await __canvas(b, ${SCALE}) : null;
+            const ca = ${imgMode} ? (${JSON.stringify(img)} ? await __imgCanvas(${JSON.stringify(img)}, 'image/gif', ${SCALE} * 72 / ${REF_DPI}) : null) : a ? await __canvas(a, ${SCALE}, __shift) : null, cb = b ? await __canvas(b, ${SCALE}) : null;
             const w = Math.max(ca ? ca.width : 0, cb ? cb.width : 0), h = Math.max(ca ? ca.height : 0, cb ? cb.height : 0);
             const c = document.createElement('canvas'); c.width = w * 2 + 6; c.height = h;
             const ctx = c.getContext('2d'); ctx.fillStyle = '#c33'; ctx.fillRect(0, 0, c.width, c.height);

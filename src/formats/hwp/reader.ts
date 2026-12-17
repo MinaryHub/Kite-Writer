@@ -1,4 +1,4 @@
-import { LineSegStats, ParaLayout, applyZoneBorder, captionInLine, lineRestarts, dropHwpLayout, wrapFromHw, bodyPxOf, estimateMissingLines, floatOverhang, floatTableX, gapInBox, headMark, indentByPara, isBreakBlock, jsonContentSize, markCellTrail, solveSpanRows, type LayoutState, type ObjPos, type PageGeomPx, type ParaHead } from '../hwpLayout';
+import { LineSegStats, ParaLayout, applyZoneBorder, captionInLine, lineRestarts, piledAtEnd, squeezeOneLine, coverFakeLeads, dropHwpLayout, wrapFromHw, bodyPxOf, estimateMissingLines, floatOverhang, floatTableX, gapInBox, headMark, indentByPara, isBreakBlock, jsonContentSize, markCellTrail, solveSpanRows, type LayoutState, type ObjPos, type PageGeomPx, type ParaHead } from '../hwpLayout';
 import { aes128EcbDecrypt } from './aes';
 import { rawParaRecs, toB64, type RawRec } from './base';
 import { attachSnaps, baseKey, digest, hfKey } from '../hwpBase';
@@ -134,6 +134,8 @@ function buildTree(recs: Rec[]): Rec[] {
 
 const u8 = (r: Rec, o: number) => (o < r.data.length ? r.data[o] : 0);
 const u16 = (r: Rec, o: number) => (o + 2 <= r.data.length ? r.dv.getUint16(o, true) : 0);
+/** 여백(HWPUNIT16): 부호 있는 값이라 0xFFFF(-1) 같은 값은 여백 없음이다 (그대로 읽으면 65535 = 23cm 여백이 되어 표가 다음 쪽으로 밀린다) */
+const m16 = (r: Rec, o: number) => { const v = u16(r, o); return v >= 0x8000 ? 0 : v; };
 const u32 = (r: Rec, o: number) => (o + 4 <= r.data.length ? r.dv.getUint32(o, true) : 0);
 const i32 = (r: Rec, o: number) => (o + 4 <= r.data.length ? r.dv.getInt32(o, true) : 0);
 const i8 = (r: Rec, o: number) => (o < r.data.length ? r.dv.getInt8(o) : 0);
@@ -481,6 +483,7 @@ class HwpConverter {
   private lastAdv = 0;
   /** 앞 본문 문단의 문단 아래 간격 (HWPUNIT) */
   private lastAfter = 0;
+  private lastSb = 0;
   private topParas = 0;
   private pageMarks = new HwpPageMarks();
   /** 탭 마크의 구분 값: 이웃한 탭이 모양이 같아도 한 글자 조각으로 합쳐지지 않게 번갈아 0·1 (합쳐지면 탭 여럿이 한 폭으로 그려진다) */
@@ -557,16 +560,62 @@ class HwpConverter {
   rawSeq = 0;
   rawHf = 0;
 
+  /** 세로 오프셋을 한글이 적용하지 않고 놓은 표 (markDroppedOffsets) */
+  private noVOff = new Set<Rec>();
+
+  /**
+   * 문단 기준으로 아래로 내려 놓은 자리차지 표인데 한글이 그 오프셋 없이 놓은 것을 찾는다: 뒤 문단의 세로 위치가
+   * '이 문단 + 표 높이 + 위·아래 바깥 여백'이면 오프셋이 들지 않았다 (보통은 오프셋까지 더한 자리다).
+   * h114: 앞 쪽에서 넘어와 쪽 맨 위에 놓인 표 — 한글은 표를 쪽 맨 위에 붙여 그린다 (오프셋만큼 내려 그리면 12pt 아래로 어긋난다)
+   */
+  private markDroppedOffsets(p: Rec, next: Rec | undefined) {
+    if (!next || next.tag !== T.PARA_HEADER) return;
+    const tbls = p.children.filter((c) => c.tag === T.CTRL_HEADER && ctrlIdOf(c) === 'tbl ');
+    if (tbls.length !== 1 || tbls[0].data.length < 36) return;
+    const c = tbls[0];
+    const a = u32(c, 4);
+    // 글자처럼 취급 아님, 세로 기준 문단, 위 맞춤, 자리 차지
+    if (a & 1 || ((a >>> 3) & 3) !== 2 || ((a >>> 5) & 7) !== 0 || ((a >>> 21) & 7) !== 1) return;
+    const off = i32(c, 8);
+    if (off < 150) return;
+    const s0 = p.children.find((x) => x.tag === T.PARA_LINE_SEG);
+    const s1 = next.children.find((x) => x.tag === T.PARA_LINE_SEG);
+    if (!s0 || !s1 || s0.data.length < 8 || s1.data.length < 8) return;
+    const d = i32(s1, 4) - i32(s0, 4);
+    const base = u32(c, 20) + m16(c, 32) + m16(c, 34);
+    if (d > 0 && Math.abs(d - base) <= 40) this.noVOff.add(c);
+  }
+
+  /** 표의 자리 정보 (한글이 적용하지 않은 세로 오프셋은 0 으로) */
+  private tblPosOf(ctrl: Rec): ObjPos {
+    const op = objPosOf(ctrl);
+    return this.noVOff.has(ctrl) ? { ...op, vOff: 0 } : op;
+  }
+
+  /** 칸·글상자 안에서 앞 문단이 끝난 자리 (px. 칸의 첫 문단 앞은 0, 모르면 null) */
+  private subPrevEnd: number | null = null;
+
   convertParagraphs(paras: Rec[], inSub: boolean, bg?: string | null, width?: number, origin?: { x: number; y: number }): JNode[] {
     const groups: JNode[][] = [];
-    for (const p of paras) {
+    // 칸·글상자 안: 앞 문단이 끝난 자리 (개체가 줄을 밀었는지 가리는 데 쓴다. 안쪽 칸을 읽는 동안에는 그 칸의 것)
+    const outerEnd = this.subPrevEnd;
+    if (inSub) this.subPrevEnd = 0;
+    for (let pi = 0; pi < paras.length; pi++) {
+      const p = paras[pi];
       if (p.tag !== T.PARA_HEADER) continue;
+      if (!inSub) this.markDroppedOffsets(p, paras[pi + 1]);
       const out = this.convertPara(p, inSub, bg, width, origin);
+      if (inSub) {
+        const sg = p.children.find((c) => c.tag === T.PARA_LINE_SEG);
+        const n = sg ? Math.floor(sg.data.length / 36) : 0;
+        this.subPrevEnd = sg && n > 0 ? hwpToPx(i32(sg, (n - 1) * 36 + 4) + i32(sg, (n - 1) * 36 + 8) + i32(sg, (n - 1) * 36 + 20)) + (this.info.paraPrs[u16(p, 8)]?.spaceAfter || 0) * (96 / 72) : null;
+      }
       this.markOriginal(p, out, inSub);
       groups.push(out);
     }
     // 칸·글상자 안: 한글이 놓은 문단 사이가 더 벌어져 있으면(개체가 글을 밀어낸 자리 등) 그만큼 띄운다
     if (inSub) gapInBox(groups);
+    this.subPrevEnd = outerEnd;
     return groups.flat();
   }
 
@@ -626,7 +675,7 @@ class HwpConverter {
       // (앞 문단에 딸린 표가 차지한 자리보다 위에서 시작해도 새 쪽이다: 그 표는 쪽을 넘어 이어졌을 수 있다)
       // 다만 앞 문단의 줄 바로 아래에 이어진 문단은 같은 쪽이다: 그 표는 한글이 다른 데(앞 쪽 끝)에 놓아 이 자리를 차지하지 않았다 (d130)
       const flows = vpos != null && Math.abs(vpos - (this.lastVpos + this.lastAdv + this.lastAfter + Math.round((pp?.spaceBefore || 0) * 100))) <= 150;
-      const reset = started && !pb && vpos != null && (lineRestarts(vpos, this.lastVpos, this.lastAdv) || ((this.layState.prevFloatEnd || 0) > 0 && !flows && hwpToPx(vpos) < this.layState.prevFloatEnd! - 4));
+      const reset = started && !pb && vpos != null && !piledAtEnd(vpos - Math.round((pp?.spaceBefore || 0) * 100), this.lastVpos - this.lastSb, this.pageGeom().bodyH, seg && seg.data.length >= 12 ? i32(seg, 8) : 0, this.lastAdv) && (lineRestarts(vpos, this.lastVpos, this.lastAdv) || ((this.layState.prevFloatEnd || 0) > 0 && !flows && hwpToPx(vpos) < this.layState.prevFloatEnd! - 4));
       // 다단 정의(cold): 구역의 첫 문단에 있으면 그 구역의 다단, 그 밖에는 '다단 설정 나누기' (여기서부터 새 다단)
       const first = this.secFirst;
       this.secFirst = false;
@@ -667,6 +716,8 @@ class HwpConverter {
         this.lastVpos = i32(seg, lo + 4);
         this.lastAdv = i32(seg, lo + 8) + i32(seg, lo + 20);
         this.lastAfter = Math.round((pp?.spaceAfter || 0) * 100);
+        // 한 줄 문단의 위 간격 (쪽 끝에 몰린 문단들은 문단 상자의 위끝이 같은 자리다: piledAtEnd)
+        this.lastSb = seg.data.length < 72 ? Math.round((pp?.spaceBefore || 0) * 100) : 0;
       }
       if (pb) blocks.push({ type: 'pageBreak' });
       if (zone) blocks.push({ type: 'columnBreak', attrs: { columns: cols, hwp: true } });
@@ -718,6 +769,7 @@ class HwpConverter {
       pp: { spaceBefore: pp?.spaceBefore || 0, spaceAfter: pp?.spaceAfter || 0, indentLeft: pp?.indentLeft || 0, indentRight: pp?.indentRight || 0, textIndent: pp?.textIndent || 0 },
       state: this.layState,
       origin,
+      subPrevEnd: inSub ? this.subPrevEnd : null,
       line0: lineSegs.length ? { x: lineSegs[0][2] + leftPx, w: lineSegs[0][1] } : undefined,
       align: pAttrs.textAlign || null,
     });
@@ -821,7 +873,7 @@ class HwpConverter {
             const table = ctrlIdOf(ctrl) === 'tbl ' ? res.find((b) => b.type === 'table') : undefined;
             // 글 앞·글 뒤로 놓인 표는 자리를 차지하지 않는다: 그 자리에 띄운다 (높이 없는 글상자에 담아. HWPX 리더와 같다).
             // 공문 양식의 직인 자리 등 — 흐름 안에 두면 칸이 그만큼 커진다 (d029: 결재란 표가 다음 쪽으로 밀렸다)
-            const tp = table ? objPosOf(ctrl) : null;
+            const tp = table ? this.tblPosOf(ctrl) : null;
             const tfp = tp && !tp.inline && (tp.wrap === 'IN_FRONT_OF_TEXT' || tp.wrap === 'BEHIND_TEXT') ? lay.floatPos(tp) : null;
             if (table && tp && !tfp) tablePos = tp;
             for (const b of res) {
@@ -845,7 +897,7 @@ class HwpConverter {
             lay.before.push(...floats);
             if (table && tfp) {
               lay.before.push({ type: 'textBox', attrs: { width: null, height: null, padding: [0, 0, 0, 0], float: tfp }, content: rest });
-            } else if (table && lay.placeTable(rest, table, objPosOf(ctrl))) {
+            } else if (table && lay.placeTable(rest, table, this.tblPosOf(ctrl))) {
               /* 떠 있는 표: 배치 셈이 맡았다 */
             } else if (rest.length) {
               flush();
@@ -1308,9 +1360,11 @@ class HwpConverter {
       const bf = bfId ? this.info.borderFills[bfId - 1] : undefined;
       // 칸의 안 여백: '칸 여백 지정'(속성 뒤 2바이트의 bit 0)이 켜진 칸만 제 값을 쓰고, 아니면 표의 기본 안 여백을 쓴다
       const ownMargin = (u16(lh, 6) & 1) === 1;
-      const cmv = ownMargin || !tbl ? [u16(lh, 24), u16(lh, 26), u16(lh, 28), u16(lh, 30)] : [u16(tbl, 10), u16(tbl, 12), u16(tbl, 14), u16(tbl, 16)];
+      const cmv = ownMargin || !tbl ? [m16(lh, 24), m16(lh, 26), m16(lh, 28), m16(lh, 30)] : [m16(tbl, 10), m16(tbl, 12), m16(tbl, 14), m16(tbl, 16)];
       const cellVm = hwpToPx(cmv[2] + cmv[3]);
       let content = this.convertParagraphs(cur.paras, true, null, w - hwpToPx(cmv[0] + cmv[1])).filter((n) => n.type !== 'pageBreak');
+      // '한 줄로 입력' 칸 (문단 목록 속성 bit 19~20 = 1): 줄 정보가 없는 문단도 한 줄에 맞춘다
+      if (((attrVal >>> 19) & 3) === 1) squeezeOneLine(content, w - hwpToPx(cmv[0] + cmv[1]));
       if (!content.length) content = [paragraph()];
       // 적힌 칸 높이가 글보다 작으면 한글은 칸 높이를 내용(마지막 줄의 글자 높이까지)으로 늘린다.
       // 칸 안에 떠 있는 개체(문단 기준)도 칸을 늘린다: 개체 아래 끝 = 문단 위끝(첫 줄 - 문단 위 간격) + 세로 오프셋 + 높이 + 바깥 아래 여백
@@ -1388,7 +1442,7 @@ class HwpConverter {
     solveSpanRows(rowH, spans, VM, rowNeed);
     const t = assembleTable(cells, nRowsDecl, nColsDecl, hwpToPx(u32(ctrl, 16)), rowH);
     // 표 속성 bit 0~1: 쪽 경계에서 나눔 (0 나누지 않음, 1 셀 단위로 나눔, 2 나눔). hwpSplit 은 쪽 나누기가 쓴다 (화면 전용)
-    if (tbl) t.attrs = { cellPadding: Math.round(hwpToPx((u16(tbl, 10) + u16(tbl, 12)) / 2) * 1000) / 1000, hwpSplit: (['none', 'cell', 'row'] as const)[u32(tbl, 0) & 3] || 'row' };
+    if (tbl) t.attrs = { cellPadding: Math.round(hwpToPx((m16(tbl, 10) + m16(tbl, 12)) / 2) * 1000) / 1000, hwpSplit: (['none', 'cell', 'row'] as const)[u32(tbl, 0) & 3] || 'row' };
     // 한글이 적어 둔 표 높이 (px, 쪽에 걸친 표는 첫 쪽 몫). 문서 노드에는 없는 값: 견주기 도구가 읽는다
     t.attrs = { ...t.attrs, hwpH: Math.round(hwpToPx(u32(ctrl, 20)) * 100) / 100 };
     // 쪽 경계에서 나눔 (표 속성 bit 0~1): 0 나누지 않음, 1 셀 단위로 나눔(줄을 통째로 넘김), 2 나눔
@@ -1401,11 +1455,11 @@ class HwpConverter {
     const objAttr = u32(ctrl, 4);
     if (objAttr & 1) t.attrs = { ...t.attrs, inline: true };
     // 표 바깥 여백 [왼, 오른, 위, 아래] (저장할 때 그대로 되돌린다). 개체 공통 속성에서 z-order(24, INT32) 다음 28 부터
-    if (ctrl.data.length >= 36) t.attrs = { ...t.attrs, outMargin: [28, 30, 32, 34].map((o) => Math.round(hwpToPx(u16(ctrl, o)) * 1000) / 1000) };
+    if (ctrl.data.length >= 36) t.attrs = { ...t.attrs, outMargin: [28, 30, 32, 34].map((o) => Math.round(hwpToPx(m16(ctrl, o)) * 1000) / 1000) };
     // 떠 있는 표(글자처럼 취급 아님)가 문단 기준(bit 3-4 = 2)으로 아래로 떨어져 있으면 그만큼 위 여백으로
     // (Kite 에는 떠 있는 개체가 없어 흐름에 놓는다: 한글에서 표가 놓이는 세로 자리는 맞춘다)
     if (!(objAttr & 1) && ((objAttr >> 3) & 3) === 2 && ctrl.data.length >= 32) {
-      const vOff = hwpToPx(u32(ctrl, 8));
+      const vOff = this.noVOff.has(ctrl) ? 0 : hwpToPx(u32(ctrl, 8));
       if (vOff > 0.5 && vOff < 2000) {
         const m = (t.attrs as any).outMargin || [0, 0, 0, 0];
         const top = Math.round((m[2] + vOff) * 1000) / 1000;
@@ -1848,7 +1902,7 @@ function objPosOf(ctrl: Rec): ObjPos {
   const AL_V: ObjPos['vAl'][] = ['TOP', 'CENTER', 'BOTTOM', 'TOP', 'BOTTOM'];
   const AL_H: ObjPos['hAl'][] = ['LEFT', 'CENTER', 'RIGHT', 'LEFT', 'RIGHT'];
   const px = (o: number, signed = true) => (ctrl.data.length >= o + 4 ? hwpToPx(signed ? i32(ctrl, o) : u32(ctrl, o)) : 0);
-  const m = (o: number) => (ctrl.data.length >= o + 2 ? hwpToPx(u16(ctrl, o)) : 0);
+  const m = (o: number) => (ctrl.data.length >= o + 2 ? hwpToPx(m16(ctrl, o)) : 0);
   return {
     inline: (a & 1) === 1,
     wrap: WRAP[(a >>> 21) & 7] || 'SQUARE',
@@ -2213,7 +2267,7 @@ export async function readHwp(data: Uint8Array): Promise<LoadedDoc> {
   }
   while (blocks.length && blocks[0].type === 'pageBreak') blocks.shift();
   // 줄 정보가 형식뿐인 문서(한글이 배치하지 않은 파일)는 그 값을 따르지 않고 자연 배치로 흐르게 한다
-  const content = docNode(conv.segStats.fake ? blocks.map((b) => wrapFromHw(dropHwpLayout(b), bodyPxOf(conv.settings.page))) : conv.segStats.none ? blocks.map((b) => wrapFromHw(b, bodyPxOf(conv.settings.page))) : blocks);
+  const content = docNode(conv.segStats.fake ? coverFakeLeads(blocks.map((b) => wrapFromHw(dropHwpLayout(b), bodyPxOf(conv.settings.page)))) : conv.segStats.none ? blocks.map((b) => wrapFromHw(b, bodyPxOf(conv.settings.page))) : blocks);
   // 한글이 줄 정보를 적지 않은 문단의 줄 높이를 같은 모양의 다른 문단에서 빌린다
   if (!conv.segStats.fake) estimateMissingLines(content);
   // 원본 보존형 저장 (formats/hwpBase.ts): 원본 DocInfo·그림 지문과 그때의 쪽 설정·머리말 열쇠, 문단마다 그때의 모양 열쇠

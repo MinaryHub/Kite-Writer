@@ -467,6 +467,8 @@ export class ParaLayout {
       align?: string | null;
       /** 문단에 글이 있다 (빈칸·컨트롤뿐이 아니다) */
       hasText?: boolean;
+      /** 칸·글상자 안: 같은 칸의 앞 문단이 끝난 자리(px, 칸 안 세로 위치). 칸의 첫 문단이면 0, 모르면 null */
+      subPrevEnd?: number | null;
     },
   ) {
     this.prevEnd = o.hwpPage || o.pageBreak ? 0 : o.state.prevEndV;
@@ -488,7 +490,7 @@ export class ParaLayout {
     const segV = this.segV;
     if (!segV.length || vOff >= Math.max(4, segV[0][1])) return false;
     const v0 = segV[0][0];
-    if (this.o.inSub) return v0 >= h + omB - 1;
+    if (this.o.inSub) return pushedInBox(v0, h, omB, this.o.subPrevEnd);
     // 새 쪽으로 넘어온 문단: 쪽 맨 위가 아니면 개체에 밀려 내려온 것. 다만 앞 문단에 딸린 표가 쪽을 넘어와 이 쪽 위쪽을 차지했을 수
     // 있으면, 줄이 꼭 이 개체 높이만큼 내려와 있을 때만 이 개체가 민 것이다 (아니면 줄은 넘어온 표 아래에 있고 개체가 그 줄을 덮는다)
     if (this.o.hwpPage) return v0 > 4 && (!(this.prevFloat > 0) || v0 <= h + omB + omT + this.o.pp.spaceBefore * PT2PX + 3);
@@ -576,9 +578,13 @@ export class ParaLayout {
       const rel = this.o.inSub ? 'PARA' : p.vRel;
       // 문단 기준: 문단 위 간격 앞에서 잰다 (floatPos 와 같다)
       const org = Math.max(0, this.segV[0][0] - this.o.pp.spaceBefore * PT2PX);
-      if (p.vAl === 'TOP') this.tableTops.set(table, rel === 'PARA' ? org + p.vOff + p.omT : rel === 'PAPER' ? p.vOff + p.omT - this.o.geom().mt : p.vOff + p.omT);
+      // 문단 기준 표를 위로 올린 오프셋(음수)이 본문 위로 나가면 한글은 본문 맨 위에 붙여 놓는다 (h057: 쪽 첫 문단의 표, 오프셋 -14px —
+      // 자리를 모르는 표로 두면 빈 문단 줄 아래로 흘러 표가 40px 내려가고 마지막 줄이 다음 쪽으로 넘어간다). 칸 안은 그대로
+      if (p.vAl === 'TOP') this.tableTops.set(table, rel === 'PARA' ? (this.o.inSub ? org + p.vOff : clampAboveBody(org + p.vOff)) + p.omT : rel === 'PAPER' ? p.vOff + p.omT - this.o.geom().mt : p.vOff + p.omT);
       else if (rel !== 'PARA') this.tableTops.set(table, pageAnchoredTop(p, rel, this.o.geom()));
-      if (!this.o.inSub && rel === 'PARA' && p.vAl === 'TOP' && p.wrap === 'TOP_AND_BOTTOM') this.o.state.prevFloatEnd = Math.max(this.o.state.prevFloatEnd || 0, org + p.vOff + p.omT + p.h + p.omB);
+      // 표가 차지하는 자리는 문단 위끝부터 '표 높이 + 위·아래 바깥 여백'이다: 아래로 내린 세로 오프셋은 들지 않는다 (h114: 오프셋 16px 인 표 뒤
+      // 문단이 표 그림의 아래 끝보다 16px 위에 놓여 있다 — 오프셋까지 넣어 견주면 그 문단을 새 쪽의 시작으로 잘못 본다)
+      if (!this.o.inSub && rel === 'PARA' && p.vAl === 'TOP' && p.wrap === 'TOP_AND_BOTTOM') this.o.state.prevFloatEnd = Math.max(this.o.state.prevFloatEnd || 0, org + Math.min(0, p.vOff) + p.omT + p.h + p.omB);
       if (this.o.inSub) {
         const up = coveredLineLift(this.segV, p, this.o.pp, !!this.o.hasText);
         if (up) table.attrs = { ...table.attrs, hwpGap: up };
@@ -613,6 +619,27 @@ export class ParaLayout {
         }
       }
     }
+    // 글자처럼 취급하는 표가 줄마다 하나씩이고 그 사이의 글은 빈칸뿐: 줄마다 그 표가 곧 줄이다 (h058: 안내 상자 표와 기관 로고 표가
+    // 한 문단의 두 줄 — 빈칸 문단을 따로 한 줄로 세우면 로고 표가 그만큼 내려가 쪽을 넘긴다). 표마다 제 줄의 자리를 단다
+    let perLine: JNode[] | null = null;
+    if (!inSub && !floating && segV.length >= 2 && paras.length > segV.length) {
+      const objs = paras.filter((b) => b.type !== 'paragraph');
+      const blank = (b: JNode) => b.type === 'paragraph' && (b.content || []).every((n) => n.type === 'text' && !(n.text || '').trim());
+      if (objs.length === segV.length && objs.every((b) => b.type === 'table' && b.attrs?.inline === true) && paras.every((b) => objs.includes(b) || blank(b))) {
+        let from = 0;
+        objs.forEach((o, k) => {
+          const at = paras.indexOf(o);
+          // 둘째 줄부터: 그 줄에서 표 앞에 놓인 빈칸만큼 들인다 (첫 줄은 문단 정렬·들여쓰기를 따른다)
+          if (k > 0) indentByBlanks(o, paras.slice(from, at));
+          from = at + 1;
+          // 줄 자리가 되돌아간 줄은 한글이 다음 쪽으로 넘긴 줄이다 (h120: 둘째 표가 다음 쪽 맨 위 — 표시하지 않으면 같은 쪽 맨 위에 겹친다)
+          const back = k > 0 && segV[k][0] < segV[k - 1][0] + Math.min(0.5, segV[k - 1][1]);
+          o.attrs = { ...o.attrs, hwpTop: r2(segV[k][0] + (+(o.attrs?.outMargin?.[2] || 0))), ...(back ? { hwpPage: true } : {}) };
+        });
+        paras = objs;
+        perLine = objs;
+      }
+    }
     const one = paras.length === 1 ? paras[0] : null;
     // 줄 정보가 낡은 그림 줄: 칸 안에서는 줄 높이를 그림 높이로 바로잡고(한글이 다시 배치하면 줄 간격까지 칸 높이에 든다),
     // 본문에서는 한글 자리를 따르지 않고 자연 배치로 흐르게 한다 (뒤 문단의 자리도 낡았다)
@@ -632,7 +659,7 @@ export class ParaLayout {
     }
     const breaks = blocks.filter(isBreakBlock);
     // 글자처럼 취급하는 표(첫 줄) + 같은 문단의 글(나머지 줄): 글 문단에 한글의 줄 자리를 단다
-    const tq = !one && !floating && !!tail && tableThenText(paras, segV, tail.lineSegs, tail.at);
+    const tq = !one && !perLine && !floating && !!tail && tableThenText(paras, segV, tail.lineSegs, tail.at);
     if (tq && inSub) paras[0].attrs = { ...paras[0].attrs, hwpVs: [segV[0]] };
     // 칸 안에서 자리를 차지하는 그림만 든 문단: 문단 위·아래 간격 없이 그림 높이만 차지한다
     if (inSub && floating && one) flowPicturePara(one);
@@ -661,7 +688,7 @@ export class ParaLayout {
     } else if (tq) {
       placeTableThenText(paras, segV);
       lead = paras[0];
-    }
+    } else if (perLine) lead = perLine[0];
     for (const [t, top] of this.tableTops) if (top > -1) t.attrs = { ...t.attrs, hwpTop: r2(Math.max(0, top)) };
     const group = [...breaks, ...this.before, ...paras, ...this.after];
     for (const b of group) {
@@ -840,12 +867,50 @@ export function estimateMissingLines(root: JNode) {
 export function dropHwpLayout(n: JNode): JNode {
   const out: JNode = { ...n };
   if (n.attrs) {
+    // 줄 폭이 적힌 한 줄짜리 줄 정보는 남긴다: 한글은 그런 문단을 다시 배치하지 않고 적힌 대로 한 줄에 눌러 담아 그린다
+    // (줄 폭이 0 이면 다시 배치한다 — 한글 2018 로 확인: hwp/writer.ts 의 줄 정보 주석. h214: 옛 Kite 가 본문 폭으로 적어 저장한
+    // 문서 — 한글은 한 줄을 넘는 문단을 글자 사이를 좁혀 한 줄에 그리고, 문단 끝의 줄 바꿈도 줄을 더 만들지 않는다).
+    // 세로 위치는 쓰지 않는다 (모두 0 이다): 줄 높이만 남기고 문단은 차례로 흐르게 한다
+    const ls = n.attrs.hwpLines as number[][] | undefined;
+    const vs = n.attrs.hwpVs as number[][] | undefined;
+    const oneLine = n.type === 'paragraph' && Array.isArray(ls) && ls.length === 1 && ls[0][0] === 0 && ls[0][1] > 1 && Array.isArray(vs) && vs.length === 1 && vs[0][1] > 0;
+    const drop = oneLine ? /^hwp(Top|Seq|Page|Col|Gap|Trail|Pitch|Seg|Chars)$/ : /^hwp(Lines|Len|Top|Seq|Page|Col|Vs|Gap|Trail|Pitch|Seg|Chars)$/;
     const a: Record<string, any> = {};
-    for (const k of Object.keys(n.attrs)) if (!/^hwp(Lines|Len|Top|Seq|Page|Col|Vs|Gap|Trail|Pitch|Seg|Chars)$/.test(k)) a[k] = n.attrs[k];
+    for (const k of Object.keys(n.attrs)) if (!drop.test(k)) a[k] = n.attrs[k];
+    if (oneLine) a.hwpVs = [[0, vs![0][1], vs![0][2], vs![0][3]]];
     out.attrs = a;
   }
   if (n.content) out.content = n.content.map(dropHwpLayout);
   return out;
+}
+
+/**
+ * '한 줄로 입력' 칸(칸 속성: 자간을 줄여 한 줄을 지킨다 — HWP 문단 목록 속성 bit 19~20 = 1, HWPX lineWrap="SQUEEZE")의 문단:
+ * 한글은 줄을 바꾸지 않고 넘치는 만큼 글자 사이를 좁혀 칸 폭에 넣는다. 한글이 배치한 문서는 줄 정보가 이미 한 줄이라 그대로
+ * 되지만, 줄 정보가 없는 문서(다른 프로그램이 쓴 파일)는 Kite 가 줄을 바꿔 표 줄이 높아진다 (h030: 장비 목록 표의 칸마다
+ * 두세 줄로 접혀 31쪽이 32쪽이 되었다). 줄 정보가 없는 문단에 '칸 안 폭의 한 줄'을 달아 hwpMetrics 가 한 줄에 맞추게 한다
+ */
+export function squeezeOneLine(content: JNode[], innerPx: number) {
+  for (const p of content) {
+    if (p.type !== 'paragraph' || p.attrs?.hwpLines || !(p.content || []).length) continue;
+    if ((p.content || []).some((n) => n.type !== 'text')) continue;
+    const w = innerPx - ((+p.attrs?.indentLeft || 0) + (+p.attrs?.indentRight || 0)) * PT2PX;
+    if (!(w > 4)) continue;
+    p.attrs = { ...p.attrs, hwpLen: jsonContentSize(p), hwpLines: [[0, r2(w)]] };
+  }
+}
+
+/**
+ * 줄 정보가 형식뿐인 문서(dropHwpLayout)에서 자리를 차지하는 표가 걸린 빈 문단: 한글은 그 문단을 다시 배치하지 않으므로 표가
+ * 문단의 줄 자리에 그대로 놓여 줄을 덮는다 (줄이 표 아래로 밀리지 않는다). 빈 문단이 줄 높이를 차지하지 않게 한다
+ * (h214: 표가 한글보다 한 줄 높이만큼 내려가 마지막 줄이 다음 쪽으로 넘어갔다)
+ */
+export function coverFakeLeads(blocks: JNode[]): JNode[] {
+  return blocks.map((b, i) => {
+    const next = blocks[i + 1];
+    if (b.type !== 'paragraph' || b.attrs?.hwpLead !== true || (b.content || []).length || !next || next.type !== 'table' || next.attrs?.inline === true) return b;
+    return { ...b, attrs: { ...b.attrs, hwpLen: 0, hwpVs: [[0, 0.02, 0, 0.02]] } };
+  });
 }
 
 /**
@@ -886,6 +951,41 @@ export function wrapFromHw(n: JNode, bodyPx: number): JNode {
 export function lineRestarts(vpos: number, lastVpos: number, lastAdv: number): boolean {
   if (vpos < lastVpos) return true;
   return lastAdv > 0 && vpos < lastVpos + lastAdv - Math.max(200, lastAdv * 0.2);
+}
+
+/**
+ * 칸·글상자 안에서 자리를 차지하는 개체가 문단의 첫 줄을 아래로 밀었는가. 첫 줄이 같은 칸의 앞 문단 끝에서 개체 높이만큼 떨어져
+ * 있으면 밀린 것이다. 앞 문단을 모르면(prevEnd null) 칸 위에서부터 개체 높이만큼 내려와 있는지로 어림한다 — 칸 가운데의 문단은
+ * 줄 자리가 본디 커서 그 어림으로는 늘 '밀렸다'가 되므로(h009: 칸 가운데의 표가 줄을 덮고 놓였는데 밀린 것으로 보아 표 뒤에
+ * 빈 줄이 하나 더 생겼다) 앞 문단 끝을 알면 그것으로 가린다. v0·prevEnd: 칸 안 세로 위치(px)
+ */
+export function pushedInBox(v0: number, h: number, omB: number, prevEnd: number | null | undefined): boolean {
+  if (prevEnd == null) return v0 >= h + omB - 1;
+  return h > 4 && v0 - prevEnd >= Math.min(h + omB - 1, 0.9 * h - 1);
+}
+
+/**
+ * 문단 기준 표의 위끝(본문 맨 위 기준 px)이 본문 위로 살짝 나가면(한 줄 남짓: 48px 안) 본문 맨 위로 붙인다. 크게 올린 표
+ * (x065: -725px — 한글은 그런 표를 다음 쪽으로 넘겨 놓았다)는 그대로 둔다: 자리를 모르는 표로 남아 앞 블록 뒤에 흐른다
+ */
+export function clampAboveBody(top: number): number {
+  return top < 0 && top > -48 ? 0 : top;
+}
+
+/**
+ * 쪽 끝에 몰린 문단인가: 첫 줄이 본문 끝을 넘고(들어갈 자리가 없다) 앞 문단보다 위가 아니다. 한글은 쪽 끝에서 넘친 빈 문단들을
+ * 다음 쪽으로 넘기지 않고 본문 끝 한 자리에 겹쳐 둔다 (h058: 쪽 나누기 앞의 빈 문단 둘이 모두 본문 끝 934px·918px 자리 —
+ * 같은 자리의 둘째 문단을 새 쪽의 시작으로 보면 그런 곳마다 빈 쪽이 하나씩 끼어 16쪽이 26쪽이 된다).
+ * vpos·lastVpos·lineH(첫 줄의 높이): HWPUNIT, bodyH: 본문 높이(px)
+ */
+export function piledAtEnd(vpos: number, lastVpos: number, bodyH: number, lineH: number, lastAdv = 0): boolean {
+  if (!(bodyH > 0) || vpos < lastVpos) return false;
+  const px = (v: number) => (v * 96) / 7200;
+  const y = px(vpos);
+  if (y <= bodyH * 0.6) return false;
+  // 이 줄이 본문 끝을 넘거나, 앞 문단의 줄이 넘쳐 있었다(그 자리를 차지하지 못했다: 같은 자리에 놓인 이 문단은 들어가는 줄이다 —
+  // h058 의 '【붙임6】': 넘친 빈 문단 둘과 같은 자리(본문 끝의 한 줄)에 놓여 그 쪽에 남는다)
+  return y + px(Math.max(0, lineH)) > bodyH + 0.5 || px(lastVpos + Math.max(0, lastAdv)) > bodyH + 0.5;
 }
 
 /** 본문 문단들의 줄 정보가 형식뿐인가: 줄 정보가 있는 문단이 둘 이상인데 모두 '세로 위치 0 인 줄 하나'일 때 */
