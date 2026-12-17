@@ -293,6 +293,8 @@ function hwpCellBreaks(leaves: { node: PMNode }[]): { list: (HwpLeafBreak | null
   /** 앞 블록 마지막 줄의 높이 (높이 없는 줄 뒤에는 같은 자리에 다음 줄이 올 수 있다) */
   let prevH = 0;
   let any = false;
+  /** 줄 정보 없는 그림 문단들 (바로 앞의, 아직 뒤 블록을 만나지 못한 것): list 안 자리와 그림 높이 */
+  const pics: { at: number; h: number }[] = [];
   for (const { node } of leaves) {
     const name = node.type.name;
     // 떠 있는 글상자의 자리 표시는 높이가 없다
@@ -301,7 +303,15 @@ function hwpCellBreaks(leaves: { node: PMNode }[]): { list: (HwpLeafBreak | null
       continue;
     }
     const vs = node.attrs?.hwpVs as number[][] | null;
-    if (!Array.isArray(vs) || !vs.length) return null;
+    if (!Array.isArray(vs) || !vs.length) {
+      // 그림만 든 문단(칸 안에서 자리를 차지하는 그림: 줄 정보를 달지 않고 그림 높이만 차지하게 둔 문단)은 나뉘지 않는 블록이다.
+      // 넘어간 자리는 뒤 블록의 줄 자리로 가린다 (h103: 그림 문단 몇 개 때문에 158문단짜리 칸 전체가 한글의 나눔 자리를 쓰지 못했다)
+      const ih = name === 'paragraph' && node.childCount === 1 && node.firstChild!.type.name === 'image' && !node.firstChild!.attrs?.float ? +node.firstChild!.attrs?.height : NaN;
+      if (!(ih > 0)) return null;
+      pics.push({ at: list.length, h: ih });
+      list.push(null);
+      continue;
+    }
     if (name === 'paragraph') {
       if (node.attrs?.hwpLen !== node.content.size) return null;
       const lines = node.attrs?.hwpLines as [number, number][] | null;
@@ -309,7 +319,20 @@ function hwpCellBreaks(leaves: { node: PMNode }[]): { list: (HwpLeafBreak | null
     } else if (name !== 'table') return null;
     const b: HwpLeafBreak = { block: null, lines: [] };
     // 같은 쪽에서 이어지는 줄은 앞줄보다 그 줄 높이만큼 아래다. 앞줄 자리 이하이면(칸 맨 위 0 에서 다시 0 으로 가는 것 포함) 넘어간 줄이다
-    if (vs[0][0] < prev + Math.min(0.5, +prevH || 0)) b.block = vs[0][0];
+    if (vs[0][0] < prev + Math.min(0.5, +prevH || 0)) {
+      // 사이에 그림 문단이 있었으면: 이 블록의 줄 자리가 그림 높이만큼 내려와 있을 때 넘어간 것은 그 그림이다 (그림이 다음 쪽 맨 위,
+      // 이 블록은 그 아래). 그림들을 모두 넘겼는지, 마지막 그림만 넘겼는지 차례로 본다
+      const sum = pics.reduce((a, q) => a + q.h, 0);
+      const lastPic = pics[pics.length - 1];
+      if (pics.length && vs[0][0] >= sum - 4) {
+        list[pics[0].at] = { block: Math.max(0, vs[0][0] - sum), lines: [] };
+        any = true;
+      } else if (lastPic && vs[0][0] >= lastPic.h - 4) {
+        list[lastPic.at] = { block: Math.max(0, vs[0][0] - lastPic.h), lines: [] };
+        any = true;
+      } else b.block = vs[0][0];
+    }
+    pics.length = 0;
     for (let i = 1; i < vs.length; i++) if (vs[i][0] < vs[i - 1][0] + Math.min(0.5, +vs[i - 1][1] || 0)) b.lines.push({ i, v: vs[i][0] });
     prev = vs[vs.length - 1][0];
     prevH = vs[vs.length - 1][1];
@@ -1271,6 +1294,10 @@ function computeLayout(
     // 나뉜 줄의 앞 조각을 닫는 선: 그 줄 칸의 아래 선 (Word 는 나뉜 칸을 쪽마다 선으로 닫는다)
     let splitLine: string | null = null;
     const noteCut = (pg: number, y: number) => {
+      // 이 칸에서 처음 넘긴 자리 (첫 쪽에 남은 내용의 끝): 한글이 나눈 자리를 모르는 칸(재서 나눈 칸)도 적어 둔다 — 적지 않으면
+      // 닫는 선의 자리(fragEnd)가 옆의 짧은 칸 내용 끝으로 잡혀, 그 아래의 이 칸 내용이 가림막에 덮인다 (h103: 여러 쪽에 걸친 칸의
+      // 그림·표가 첫 쪽에서 보이지 않았다)
+      if (firstCut == null && pg === startPage) firstCut = T(pg) + y;
       const b = breaks[breaks.length - 1];
       const ref = cutRef.get(pg);
       if (ref && ref.cut) ref.cut.y = Math.max(ref.cut.y, y);
@@ -1620,6 +1647,16 @@ function computeLayout(
         ok = false;
         return;
       }
+      // anyBox(줄을 쪽 끝에서 끊는다): 줄어든 줄 안에서 세로 맞춤이 다시 되므로, 지금 자리(적힌 높이의 줄에서 가운데·아래로 맞춘 자리)가
+      // 아니라 '칸 위 여백 + 내용 높이'가 남은 자리에 드는지를 본다 (h001: 30px 줄의 가운데 맞춤 글이 남은 20px 에 들어간다 —
+      // 한글은 줄을 20px 로 끊어 그 쪽에 두는데, 지금 자리로 보면 글이 1px 넘어 줄째 다음 쪽으로 넘겼다)
+      const cellEl = anyBox ? nodeDom(rowPos + 1 + off) : null;
+      const padT = cellEl instanceof HTMLElement ? pxOf(getComputedStyle(cellEl).paddingTop) : 0;
+      // 줄이 정말 그 높이까지 줄어들 수 있을 때만이다: 칸의 내용 높이(위아래 안 여백 포함)가 남은 자리에 들어야 한다 — 아니면 줄은 줄지
+      // 않는데 줄었다고 셈해 뒤 줄들의 자리가 어긋난다 (x065: 가운데 맞춤 칸이 많은 표의 줄들이 겹쳤다)
+      const boxH = cellEl instanceof HTMLElement ? cellContentHeight(cellEl) : null;
+      const refit = anyBox && boxH != null && uTop + shift + boxH <= limit + 1.5;
+      let first: number | null = null;
       for (const lf of collectLeaves(cell, rowPos + 1 + off + 1)) {
         const el = nodeDom(lf.pos) as HTMLElement | null;
         if (!(el instanceof HTMLElement)) {
@@ -1627,6 +1664,7 @@ function computeLayout(
           return;
         }
         const r = el.getBoundingClientRect();
+        if (first == null) first = rel(r.top);
         let bottom = rel(r.bottom);
         if (lf.node.isTextblock) {
           const boxes = hwpLineBoxes(lf.node, false);
@@ -1640,7 +1678,7 @@ function computeLayout(
           bottom = y + vs[vs.length - 1][1];
         }
         // 한글은 글자 높이가 본문 끝을 0.3pt 넘는 줄도 그 쪽에 둔다 (쪽 끝에 남은 표 제목 줄로 확인): 1.5px 까지는 들어간 것으로 본다
-        if (bottom + shift > limit + 1.5) {
+        if ((refit ? Math.min(bottom, uTop + padT + (bottom - first)) : bottom) + shift > limit + 1.5) {
           ok = false;
           return;
         }

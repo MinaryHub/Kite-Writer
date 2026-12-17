@@ -1,4 +1,4 @@
-import { LineSegStats, applyZoneBorder, captionInLine, cellContentNeed, coveredLineLift, lineRestarts, pageAnchoredTop, dropHwpLayout, wrapFromHw, bodyPxOf, floatOverhang, floatTableX, flowPicturePara, headMark, indentByBlanks, indentByPara, leftOnPrevPage, markCellTrail, placeTableThenText, sideBySide, staleImageLine, tableThenText, type FloatHw, type ObjPos, type ParaHead } from '../hwpLayout';
+import { LineSegStats, applyZoneBorder, captionInLine, cellContentNeed, coveredLineLift, lineRestarts, piledAtEnd, pushedInBox, clampAboveBody, squeezeOneLine, coverFakeLeads, pageAnchoredTop, dropHwpLayout, wrapFromHw, bodyPxOf, floatOverhang, floatTableX, flowPicturePara, headMark, indentByBlanks, indentByPara, leftOnPrevPage, markCellTrail, placeTableThenText, sideBySide, staleImageLine, tableThenText, type FloatHw, type ObjPos, type ParaHead } from '../hwpLayout';
 import { cleanLook, type PicLook } from '../picLook';
 import { olePreview } from '../olePreview';
 import { isMetafileExt, metafileToSvg } from '../metafile';
@@ -527,6 +527,12 @@ const PT2PX = 96 / 72;
 const MM2PX = 96 / 25.4;
 
 /** 크기·오프셋 값: 음수가 부호 없는 32비트로 적힌 것(4294966911 = -385)을 되돌린다 */
+/** 여백 값(HWPUNIT16): 부호 있는 16비트라 65535·4294967295(-1) 같은 값은 여백 없음이다 */
+function mAttr(el: Element | null | undefined, name: string, def = 0): number {
+  const v = numAttr(el, name, def);
+  return v >= 0x8000 || v < 0 ? 0 : v;
+}
+
 function i32Attr(el: Element | null, name: string, def = 0): number {
   let v = numAttr(el, name, def);
   if (v > 0x7fffffff) v -= 0x100000000;
@@ -714,6 +720,7 @@ export class HwpxConverter {
   private lastAdv = 0;
   /** 앞 본문 문단의 문단 아래 간격 (HWPUNIT) */
   private lastAfter = 0;
+  private lastSb = 0;
   /** 앞 본문 문단에 딸려 그 문단 자리에 놓인 표(자리를 차지하는 문단 기준 표)의 아래 끝 (쪽 안, px. 없으면 0) */
   private prevFloatEnd = 0;
   private topParas = 0;
@@ -747,6 +754,7 @@ export class HwpxConverter {
     this.lastVpos = 0;
     this.lastAdv = 0;
     this.lastAfter = 0;
+    this.lastSb = 0;
     this.prevFloatEnd = 0;
     this.topParas = 0;
     this.pageMarks.reset();
@@ -779,10 +787,10 @@ export class HwpxConverter {
     const w = hwpToPx(sz.w);
     const h = hwpToPx(sz.h);
     const om = kid(el, 'outMargin');
-    const omB = hwpToPx(numAttr(om, 'bottom', 0));
-    const omT = hwpToPx(numAttr(om, 'top', 0));
-    const omL = hwpToPx(numAttr(om, 'left', 0));
-    const omR = hwpToPx(numAttr(om, 'right', 0));
+    const omB = hwpToPx(mAttr(om, 'bottom', 0));
+    const omT = hwpToPx(mAttr(om, 'top', 0));
+    const omL = hwpToPx(mAttr(om, 'left', 0));
+    const omR = hwpToPx(mAttr(om, 'right', 0));
     const wrap = attr(el, 'textWrap') || 'SQUARE';
     // 칸·글상자 안에서 자리를 차지하는 개체는 칸의 내용 높이에 든다 (칸의 세로 맞춤이 그 높이로 정해진다): 흐름 안에 둔다
     if (ctx.inSub && wrap === 'TOP_AND_BOTTOM') return null;
@@ -832,7 +840,7 @@ export class HwpxConverter {
     }
     // 폭을 모르면(칸 안) 왼쪽 맞춤으로
     const x = base + (!(refW > 0) ? hOff + omL : hAl === 'CENTER' ? (refW - w) / 2 + hOff : hAl === 'RIGHT' || hAl === 'OUTSIDE' ? refW - w - hOff - omR : hOff + omL);
-    const hw: FloatHw = { wrap, vr: attr(pos, 'vertRelTo') || 'PARA', hr: hRel, va: vAl, ha: hAl, vo: i32Attr(pos, 'vertOffset', 0), ho: i32Attr(pos, 'horzOffset', 0), om: ['left', 'right', 'top', 'bottom'].map((k) => numAttr(om, k, 0)) };
+    const hw: FloatHw = { wrap, vr: attr(pos, 'vertRelTo') || 'PARA', hr: hRel, va: vAl, ha: hAl, vo: i32Attr(pos, 'vertOffset', 0), ho: i32Attr(pos, 'horzOffset', 0), om: ['left', 'right', 'top', 'bottom'].map((k) => mAttr(om, k, 0)) };
     return { x: r2(x), y: r2(y), ...(wrap === 'BEHIND_TEXT' ? { behind: true } : {}), ...(py != null ? { py: r2(py) } : {}), hw };
   }
 
@@ -851,13 +859,25 @@ export class HwpxConverter {
   rawSeq = 0;
   rawHf = 0;
 
+  /** 칸·글상자 안에서 앞 문단이 끝난 자리 (px. 칸의 첫 문단 앞은 0, 모르면 null) */
+  private subPrevEnd: number | null = null;
+
   convertParagraphs(ps: Element[], ctx: Ctx): JNode[] {
     const out: JNode[] = [];
     // 칸·글상자 안: 한글이 놓은 문단 사이가 줄 높이·문단 간격으로 셈한 것보다 벌어져 있으면(개체가 글을 밀어낸 자리 등)
     // 그만큼 문단 위를 띄운다. 본문(최상위)은 쪽 나누기가 한글의 세로 위치에 직접 맞춘다 (hwpTop)
     let prevEnd: number | null = 0;
+    // 칸·글상자 안: 앞 문단이 끝난 자리 (개체가 줄을 밀었는지 가리는 데 쓴다. 안쪽 칸을 읽는 동안에는 그 칸의 것)
+    const outerEnd = this.subPrevEnd;
+    if (ctx.inSub) this.subPrevEnd = 0;
     for (const p of ps) {
       const blocks = this.convertP(p, ctx);
+      if (ctx.inSub) {
+        const sgs = kids(kid(p, 'linesegarray'), 'lineseg');
+        const lsg = sgs[sgs.length - 1];
+        const ppE = this.h.paraPrs.get(attr(p, 'paraPrIDRef') || '');
+        this.subPrevEnd = lsg ? hwpToPx(i32Attr(lsg, 'vertpos', 0) + i32Attr(lsg, 'vertsize', 0) + i32Attr(lsg, 'spacing', 0)) + (ppE?.spaceAfter || 0) * PT2PX : null;
+      }
       // 원본 보존형 저장 (formats/hwpBase.ts): 본문 문단의 원문. 그 문단에서 나온 블록들이 한 묶음 (고치지 않았으면 원문으로 쓴다)
       if (!ctx.inSub && this.rawNs && !this.inHF) {
         const parts = blocks.filter((b) => b.type !== 'pageBreak' && b.type !== 'columnBreak');
@@ -893,6 +913,7 @@ export class HwpxConverter {
       }
       pushAll(out, blocks);
     }
+    this.subPrevEnd = outerEnd;
     // 칸·글상자의 마지막 줄 아래 간격은 칸 높이에 들지 않는다: 마지막 블록이 표면 그 아래 간격을 지운다
     if (ctx.inSub) {
       const last = [...out].reverse().find((b) => b.type !== 'pageBreak' && !b.attrs?.float);
@@ -962,7 +983,7 @@ export class HwpxConverter {
       // (앞 문단에 딸린 표가 차지한 자리보다 위에서 시작해도 새 쪽이다: 그 표는 쪽을 넘어 이어졌을 수 있다)
       // 다만 앞 문단의 줄 바로 아래에 이어진 문단은 같은 쪽이다: 그 표는 한글이 다른 데(앞 쪽 끝)에 놓아 이 자리를 차지하지 않았다 (d130)
       const flows = vpos != null && Math.abs(vpos - (this.lastVpos + this.lastAdv + this.lastAfter + Math.round(pp.spaceBefore * 100))) <= 150;
-      const reset = !first && !pageBreak && vpos != null && (lineRestarts(vpos, this.lastVpos, this.lastAdv) || (this.prevFloatEnd > 0 && !flows && hwpToPx(vpos) < this.prevFloatEnd - 4));
+      const reset = !first && !pageBreak && vpos != null && !piledAtEnd(vpos - Math.round(pp.spaceBefore * 100), this.lastVpos - this.lastSb, this.pageGeom().bodyH, i32Attr(segEls[0], 'vertsize', 0), this.lastAdv) && (lineRestarts(vpos, this.lastVpos, this.lastAdv) || (this.prevFloatEnd > 0 && !flows && hwpToPx(vpos) < this.prevFloatEnd - 4));
       // 다단 정의: 구역의 첫 문단에 있으면 그 구역의 다단, 그 밖에는 '다단 설정 나누기' (여기서부터 새 다단)
       const colPr = findColPr(p);
       const cols = colPr ? columnsOfColPr(colPr, this.pageGeom().bodyW / MM2PX) : null;
@@ -1002,6 +1023,8 @@ export class HwpxConverter {
         this.lastVpos = numAttr(ls, 'vertpos', 0);
         this.lastAdv = i32Attr(ls, 'vertsize', 0) + i32Attr(ls, 'spacing', 0);
         this.lastAfter = Math.round(pp.spaceAfter * 100);
+        // 한 줄 문단의 위 간격 (쪽 끝에 몰린 문단들은 문단 상자의 위끝이 같은 자리다: piledAtEnd)
+        this.lastSb = segEls.length === 1 ? Math.round(pp.spaceBefore * 100) : 0;
       }
       if (pageBreak) blocks.push({ type: 'pageBreak' });
       if (zone) blocks.push({ type: 'columnBreak', attrs: { columns: cols, hwp: true } });
@@ -1022,10 +1045,12 @@ export class HwpxConverter {
      * 한글 판에 따라 빈 문단의 줄을 개체 아래로 밀기도 하고(2018) 제자리에 둔 채 개체가 덮기도 하므로(2014),
      * 첫 줄이 앞 문단 끝에서 개체 높이만큼 떨어져 있는지로 가린다
      */
+    /** 같은 칸의 앞 문단이 끝난 자리 (이 문단을 읽기 전의 값) */
+    const subEnd0 = ctx.inSub ? this.subPrevEnd : null;
     const pushed = (h: number, omB: number, vOff: number, omT = 0): boolean => {
       if (!segV.length || vOff >= Math.max(4, segV[0][1])) return false;
       const v0 = segV[0][0];
-      if (ctx.inSub) return v0 >= h + omB - 1;
+      if (ctx.inSub) return pushedInBox(v0, h, omB, subEnd0);
       // 새 쪽으로 넘어온 문단: 쪽 맨 위가 아니면 개체에 밀려 내려온 것. 다만 앞 문단에 딸린 표가 쪽을 넘어와 이 쪽 위쪽을 차지했을 수
       // 있으면, 줄이 꼭 이 개체 높이만큼 내려와 있을 때만 이 개체가 민 것이다 (아니면 줄은 넘어온 표 아래에 있고 개체가 그 줄을 덮는다)
       if (hwpPage) return v0 > 4 && (!(prevFloat > 0) || v0 <= h + omB + omT + pp.spaceBefore * PT2PX + 3);
@@ -1104,9 +1129,9 @@ export class HwpxConverter {
             } else if (segV.length && tpos && attr(tpos, 'treatAsChar') !== '1') {
               // 떠 있는 표는 문단의 글을 쪼개지 않는다. 글이 있는 문단의 첫 줄 자리에 걸친 표는 글을 아래로 밀어내므로 글보다 먼저 온다
               const tOff = hwpToPx(i32Attr(tpos, 'vertOffset', 0));
-              const omT = hwpToPx(numAttr(kid(child, 'outMargin'), 'top', 0));
+              const omT = hwpToPx(mAttr(kid(child, 'outMargin'), 'top', 0));
               const tH = hwpToPx(objSize(child).h);
-              const tOmB = hwpToPx(numAttr(kid(child, 'outMargin'), 'bottom', 0));
+              const tOmB = hwpToPx(mAttr(kid(child, 'outMargin'), 'bottom', 0));
               if (leftOnPrevPage(segV, attr(child, 'textWrap') || '', ctx.inSub ? 'PARA' : attr(tpos, 'vertRelTo') || 'PARA', tOff, { inSub: !!ctx.inSub, hwpPage, pageBreak, hasText })) {
                 // 표는 앞 쪽 끝에 남고 글만 새 쪽으로 넘어왔다: 표를 글 앞에 흐르게 둔다 (앞 블록 바로 뒤)
                 t.attrs = { ...t.attrs, hwpAnchor: 'next', hwpPos, hwpSeg: [] };
@@ -1122,11 +1147,11 @@ export class HwpxConverter {
                 const rel = ctx.inSub ? 'PARA' : attr(tpos, 'vertRelTo') || 'PARA';
                 const vAl = attr(tpos, 'vertAlign') === 'CENTER' ? 'CENTER' : attr(tpos, 'vertAlign') === 'BOTTOM' ? 'BOTTOM' : 'TOP';
                 const op: ObjPos = { inline: false, wrap: twrap === 'SQUARE' ? 'SQUARE' : 'TOP_AND_BOTTOM', vRel: rel === 'PAPER' ? 'PAPER' : rel === 'PARA' ? 'PARA' : 'PAGE', hRel: 'PARA', vAl, hAl: 'LEFT', vOff: tOff, hOff: 0, w: 0, h: tH, omT, omB: tOmB };
-                if (vAl === 'TOP') tableTops.set(t, rel === 'PARA' ? Math.max(0, segV[0][0] - pp.spaceBefore * PT2PX) + tOff + omT : rel === 'PAPER' ? tOff + omT - this.pageGeom().mt : tOff + omT);
+                if (vAl === 'TOP') tableTops.set(t, rel === 'PARA' ? (ctx.inSub ? Math.max(0, segV[0][0] - pp.spaceBefore * PT2PX) + tOff : clampAboveBody(Math.max(0, segV[0][0] - pp.spaceBefore * PT2PX) + tOff)) + omT : rel === 'PAPER' ? tOff + omT - this.pageGeom().mt : tOff + omT);
                 // 쪽·종이의 아래(가운데)에 맞춘 표 (공문 양식의 결재란 등)
                 else if (rel !== 'PARA') tableTops.set(t, pageAnchoredTop(op, rel, this.pageGeom()));
                 // 칸 안에서 빈 문단의 줄을 덮고 놓인 표: 문단이 차지한 높이만큼 끌어올린다
-                if (!ctx.inSub && rel === 'PARA' && vAl === 'TOP' && op.wrap === 'TOP_AND_BOTTOM') this.prevFloatEnd = Math.max(this.prevFloatEnd, Math.max(0, segV[0][0] - pp.spaceBefore * PT2PX) + tOff + omT + tH + tOmB);
+                if (!ctx.inSub && rel === 'PARA' && vAl === 'TOP' && op.wrap === 'TOP_AND_BOTTOM') this.prevFloatEnd = Math.max(this.prevFloatEnd, Math.max(0, segV[0][0] - pp.spaceBefore * PT2PX) + Math.min(0, tOff) + omT + tH + tOmB);
                 if (ctx.inSub) {
                   const up = coveredLineLift(segV, op, pp, hasText);
                   if (up) t.attrs = { ...t.attrs, hwpGap: up };
@@ -1136,7 +1161,7 @@ export class HwpxConverter {
               // 줄 정보가 없는 문단(한글이 배치하지 않은 파일): 쪽·종이의 아래나 가운데에 맞춘 표는 줄과 상관없이 자리가 정해진다
               // (공문의 결재란·직인). 그 밖의 표는 흐름 안에 둔다
               const rel = attr(tpos, 'vertRelTo') === 'PAPER' ? 'PAPER' : 'PAGE';
-              const op: ObjPos = { inline: false, wrap: 'TOP_AND_BOTTOM', vRel: rel, hRel: 'PARA', vAl: attr(tpos, 'vertAlign') === 'CENTER' ? 'CENTER' : 'BOTTOM', hAl: 'LEFT', vOff: hwpToPx(i32Attr(tpos, 'vertOffset', 0)), hOff: 0, w: 0, h: hwpToPx(objSize(child).h), omT: hwpToPx(numAttr(kid(child, 'outMargin'), 'top', 0)), omB: hwpToPx(numAttr(kid(child, 'outMargin'), 'bottom', 0)) };
+              const op: ObjPos = { inline: false, wrap: 'TOP_AND_BOTTOM', vRel: rel, hRel: 'PARA', vAl: attr(tpos, 'vertAlign') === 'CENTER' ? 'CENTER' : 'BOTTOM', hAl: 'LEFT', vOff: hwpToPx(i32Attr(tpos, 'vertOffset', 0)), hOff: 0, w: 0, h: hwpToPx(objSize(child).h), omT: hwpToPx(mAttr(kid(child, 'outMargin'), 'top', 0)), omB: hwpToPx(mAttr(kid(child, 'outMargin'), 'bottom', 0)) };
               t.attrs = { ...t.attrs, hwpAnchor: 'prev', hwpPos, hwpSeg: [] };
               after.push(...tb);
               tableTops.set(t, pageAnchoredTop(op, rel, this.pageGeom()));
@@ -2186,7 +2211,7 @@ export class HwpxConverter {
           // 음수 오프셋이 부호 없는 수로 적힌 문서
           if (vo >= 2 ** 31) vo -= 2 ** 32;
           const om = kid(ob, 'outMargin');
-          const raw = vo + numAttr(sz, 'height', 0) + (om ? numAttr(om, 'bottom', 0) : 0);
+          const raw = vo + numAttr(sz, 'height', 0) + (om ? mAttr(om, 'bottom', 0) : 0);
           // 자리를 차지하는 개체가 첫 줄을 아래로 밀었으면(첫 줄이 앞 문단 끝에서 개체 높이만큼 떨어져 있다) 문단 위끝은 앞 문단 끝이다
           // (밀린 줄 자리를 위끝으로 보면 개체 높이를 두 번 센다)
           const pushed = (attr(ob, 'textWrap') || '') === 'TOP_AND_BOTTOM' && v0 >= prevEnd + raw - 100;
@@ -2209,7 +2234,7 @@ export class HwpxConverter {
     const rowNeed: number[] = [];
     /** 표의 기본 안 여백 [왼, 오른, 위, 아래] (HWPUNIT) */
     const inM0 = kid(tbl, 'inMargin');
-    const tblMargin = inM0 ? ['left', 'right', 'top', 'bottom'].map((k) => numAttr(inM0, k, k === 'top' || k === 'bottom' ? 141 : 510)) : [510, 510, 141, 141];
+    const tblMargin = inM0 ? ['left', 'right', 'top', 'bottom'].map((k) => mAttr(inM0, k, k === 'top' || k === 'bottom' ? 141 : 510)) : [510, 510, 141, 141];
     kids(tbl, 'tr').forEach((tr, ri) => {
       kids(tr, 'tc').forEach((tc, ci) => {
         const addr = kid(tc, 'cellAddr');
@@ -2227,8 +2252,10 @@ export class HwpxConverter {
         // 칸의 안 여백: '칸 여백 지정'(hasMargin)이 켜진 칸만 제 값을 쓰고, 아니면 표의 기본 안 여백을 쓴다
         const cmEl = kid(tc, 'cellMargin');
         const ownMargin = attr(tc, 'hasMargin') === '1' && !!cmEl;
-        const cmv = ownMargin ? ['left', 'right', 'top', 'bottom'].map((k) => numAttr(cmEl, k, 0)) : tblMargin;
+        const cmv = ownMargin ? ['left', 'right', 'top', 'bottom'].map((k) => mAttr(cmEl, k, 0)) : tblMargin;
         let content = this.convertParagraphs(kids(sub, 'p'), { inSub: true, width: w - hwpToPx(cmv[0] + cmv[1]) });
+        // '한 줄로 입력' 칸: 줄 정보가 없는 문단도 한 줄에 맞춘다
+        if (attr(sub, 'lineWrap') === 'SQUEEZE') squeezeOneLine(content, w - hwpToPx(cmv[0] + cmv[1]));
         content = content.filter((n) => n.type !== 'pageBreak');
         if (!content.length) content = [paragraph()];
         // 적힌 칸 높이가 글(마지막 줄의 글자 높이까지)보다 작으면 한글은 칸 높이를 그 내용 높이로 늘린다 (마지막 줄 아래 간격·
@@ -2347,7 +2374,7 @@ export class HwpxConverter {
     const inM = kid(tbl, 'inMargin');
     const tAttrs: Record<string, any> = {};
     // 0.001px 까지 (원본 보존형 저장: 0.1px 로 자르면 HWPUNIT 로 되돌릴 때 어긋나 한글이 그 뒤를 다시 배치한다)
-    if (inM) tAttrs.cellPadding = Math.round(hwpToPx((numAttr(inM, 'left', 510) + numAttr(inM, 'right', 510)) / 2) * 1000) / 1000;
+    if (inM) tAttrs.cellPadding = Math.round(hwpToPx((mAttr(inM, 'left', 510) + mAttr(inM, 'right', 510)) / 2) * 1000) / 1000;
     // 쪽 경계에서 나눔: 한글은 '나눔'을 CELL 로, '셀 단위로 나눔'(줄을 통째로 넘김)을 TABLE 로 적는다 (한글의 미리 보기 그림으로 확인)
     const pbk = (attr(tbl, 'pageBreak') || 'CELL').toUpperCase();
     if (pbk === 'TABLE') tAttrs.pageSplit = 'row';
@@ -2357,7 +2384,7 @@ export class HwpxConverter {
     const pb = attr(tbl, 'pageBreak');
     tAttrs.hwpSplit = pb === 'CELL' ? 'cell' : pb === 'NONE' ? 'none' : 'row';
     const outM = kid(tbl, 'outMargin');
-    if (outM) tAttrs.outMargin = ['left', 'right', 'top', 'bottom'].map((k) => Math.round(hwpToPx(numAttr(outM, k, 283)) * 1000) / 1000);
+    if (outM) tAttrs.outMargin = ['left', 'right', 'top', 'bottom'].map((k) => Math.round(hwpToPx(mAttr(outM, k, 283)) * 1000) / 1000);
     // 떠 있는 표(글자처럼 취급 아님)가 문단 기준으로 아래로 떨어져 있으면 그만큼 위 여백으로 (Kite 에는 떠 있는 개체가 없다)
     if (!tAttrs.inline && pos && attr(pos, 'vertRelTo') === 'PARA') {
       const vOff = hwpToPx(numAttr(pos, 'vertOffset', 0));
@@ -2647,7 +2674,7 @@ export async function readHwpx(data: Uint8Array): Promise<LoadedDoc> {
   }
   if (masters.length) settings.masterPages = masters;
   // 줄 정보가 형식뿐인 문서(한글이 배치하지 않은 파일)는 그 값을 따르지 않고 자연 배치로 흐르게 한다
-  const content = docNode(conv.segStats.fake ? blocks.map((b) => wrapFromHw(dropHwpLayout(b), bodyPxOf(settings.page))) : conv.segStats.none ? blocks.map((b) => wrapFromHw(b, bodyPxOf(settings.page))) : blocks);
+  const content = docNode(conv.segStats.fake ? coverFakeLeads(blocks.map((b) => wrapFromHw(dropHwpLayout(b), bodyPxOf(settings.page)))) : conv.segStats.none ? blocks.map((b) => wrapFromHw(b, bodyPxOf(settings.page))) : blocks);
   // 원본 보존형 저장 (formats/hwpBase.ts): 원본 머리부·첫 구역 정의와 그때의 쪽 설정 열쇠, 문단마다 그때의 문단 모양 열쇠
   if (headerXml) {
     const bins = Object.fromEntries([...images].map(([id, src]) => [id, digest(src)]));

@@ -120,6 +120,10 @@ interface Piece {
   lead?: boolean;
   /** 줄 끝 빈칸: 폭 0 으로 (한글은 줄 끝 빈칸을 줄 폭에 넣지 않는다) */
   hang?: boolean;
+  /** 밑줄·취소선이 그어진 글 (줄 끝 빈칸이어도 선이 보인다: 줄에 남는 자리만큼은 폭을 지킨다) */
+  deco?: boolean;
+  /** 줄 끝 빈칸 가운데 지키는 폭(px) */
+  keep?: number;
   /** 줄 바꿈을 Kite 가 하는 문단의 첫머리 빈칸: 양쪽 정렬로 늘어나지 않게 통짜 상자(inline-block)로 둔다 */
   solid?: boolean;
   /** 문단 머리(글머리표·문단 번호): width 폭의 상자에 놓는다. sb 는 머리 글자 뒤 빈칸의 폭(상자 안에서 없앤다) */
@@ -516,11 +520,18 @@ function lineDecos(node: PMNode, pos: number, pieces: Piece[] | null, out: Decor
     } else if (align === 'justify' && !last && sp) {
       const e = (goal - w) / sp;
       for (const p of ps) if (!p.lead) p.ws += e;
+    } else if (align === 'left' || align === 'justify') {
+      // 왼쪽 맞춤 줄(양쪽 맞춤의 끝 줄 포함)의 끝에 밑줄·취소선 그은 빈칸: 한글은 줄에 남는 자리까지 선을 긋는다 (서식의 '성명: ____' 같은
+      // 밑줄 칸. h214: 폭을 0 으로 두면 밑줄이 통째로 사라진다). 남는 자리만큼만 폭을 지키고 넘치는 몫은 버린다
+      const tails = pieces.filter((p) => p.from >= a && p.to <= b && p.hang && p.deco && p.width > 0);
+      const tw = tails.reduce((s, p) => s + p.width, 0);
+      const room = Math.min(tw, target - w);
+      if (room > 0.5) for (const p of tails) p.keep = (p.width / tw) * room;
     }
   }
   if (pieces) for (const p of pieces) if (p.hang) {
     // 줄 끝 빈칸은 폭 0 (가운데·오른쪽 정렬이 한글처럼 글자 끝에 맞도록)
-    p.ws -= p.width / Math.max(1, p.spaces);
+    p.ws -= (p.width - Math.min(p.width, p.keep || 0)) / Math.max(1, p.spaces);
   }
   out.push(Decoration.node(pos, pos + node.nodeSize, { style: 'white-space: pre' }));
   return true;
@@ -609,6 +620,7 @@ function decosIn(doc: PMNode, from: number, to: number, out: Decoration[]) {
       const ts = child.marks.find((m) => m.type.name === 'textStyle');
       maxPt = Math.max(maxPt, +(ts?.attrs.fontSize || node.attrs?.fontSize || DEFAULT_FONT_SIZE));
       const ps = piecesFor(child, pos + 1 + off, node, cuts);
+      if (ps && child.marks.some((m) => m.type.name === 'underline' || m.type.name === 'strike')) for (const q of ps) q.deco = true;
       if (ps) groups.push(ps);
       else measurable = false;
     });
