@@ -747,6 +747,7 @@ function validateChat(req: any): ChatRequest {
     if (!EFFORTS.has(req.effort)) throw new Error('effort 값이 올바르지 않습니다.');
     out.effort = req.effort;
   }
+  if (req.cache === true) out.cache = true;
   return out;
 }
 let activeChats = 0;

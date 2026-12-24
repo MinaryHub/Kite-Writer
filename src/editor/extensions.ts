@@ -42,6 +42,7 @@ import { Pagination } from './extensions/pagination';
 import { TableResize } from './extensions/tableResize';
 import { CheckMarks } from './extensions/checkMarks';
 import { Insertion, Deletion, TrackChanges } from './extensions/trackChanges';
+import { TrackRange } from './extensions/trackRange';
 import { CommentMark } from './extensions/comments';
 import { HwpMetrics } from './extensions/hwpMetrics';
 import { HwpKeep } from './extensions/hwpKeep';
@@ -156,7 +157,7 @@ export function getExtensions(): AnyExtension[] {
 
 /** 편집 화면용 확장 (스키마 + 편집 기능) */
 export function getEditorExtensions(): AnyExtension[] {
-  return [...getExtensions(), KeyboardExtras, CellNoWrap, Search, CharacterCount, Pagination, TableResize, CheckMarks, TrackChanges, HwpMetrics, HwpKeep, Sections, TabFill, FloatWrap, ObjectPick];
+  return [...getExtensions(), KeyboardExtras, CellNoWrap, Search, CharacterCount, Pagination, TableResize, CheckMarks, TrackChanges, TrackRange, HwpMetrics, HwpKeep, Sections, TabFill, FloatWrap, ObjectPick];
 }
 
 let cachedSchema: Schema | null = null;

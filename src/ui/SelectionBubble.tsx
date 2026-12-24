@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
+import type { Editor } from '@tiptap/react';
 import { TextSelection } from '@tiptap/pm/state';
 import { Fragment, Slice } from '@tiptap/pm/model';
 import { useApp, useEditorTick } from '../app/hooks';
@@ -6,6 +7,7 @@ import { app } from '../app/controller';
 import { Icon } from './Icon';
 import { aiAvailable, aiComplete, currentAi } from '../ai/client';
 import { reportAiResponse } from '../ai/report';
+import { trackRange } from '../editor/extensions/trackRange';
 import { listChanges, newChangeId, resolveChanges, TRACK_SKIP } from '../editor/extensions/trackChanges';
 
 /**
@@ -31,10 +33,13 @@ const SYSTEM = `당신은 한국어 문서 편집기 Kite 의 글쓰기 도우�
 
 type Phase = { kind: 'idle' } | { kind: 'menu' } | { kind: 'ask' } | { kind: 'busy'; text: string } | { kind: 'done'; changeId: string; text: string };
 
+/** 문서마다 하나씩 둔다: AI 답을 기다리는 동안 다른 탭으로 옮겨도 진행 상태와 제안은 고른 문서에 남는다 */
 export function SelectionBubble() {
-  const appState = useApp();
-  const tab = appState.active;
-  const editor = tab?.editor || null;
+  const { docs, activeId } = useApp();
+  return docs.map((d) => <Bubble key={d.id} editor={d.editor} active={d.id === activeId} />);
+}
+
+function Bubble({ editor, active }: { editor: Editor; active: boolean }) {
   useEditorTick(editor);
   const [phase, setPhase] = useState<Phase>({ kind: 'idle' });
   const [mouseDown, setMouseDown] = useState(false);
@@ -58,7 +63,15 @@ export function SelectionBubble() {
     };
   }, []);
 
-  if (!editor || appState.multiPage || appState.paletteOpen || appState.dialog) return null;
+  // 문서를 닫으면 받던 답도 멈춘다
+  useEffect(() => () => ctrl.current?.abort(), []);
+
+  // 다른 탭으로 옮기면 펼친 차림은 접는다
+  useEffect(() => {
+    if (!active) setPhase((p) => (p.kind === 'menu' || p.kind === 'ask' ? { kind: 'idle' } : p));
+  }, [active]);
+
+  if (!active || app.multiPage || app.paletteOpen || app.dialog) return null;
   const sel = editor.state.selection;
   const selKey = `${sel.from}-${sel.to}`;
   // 선택이 바뀌면 처음 상태로 (끝난 제안을 보여 주는 중이면 그 범위 안에서는 유지)
@@ -84,32 +97,39 @@ export function SelectionBubble() {
   const run = async (instruction: string) => {
     const { from, to } = editor.state.selection;
     if (from === to) return;
-    const text = editor.state.doc.textBetween(from, to, '\n\n', ' ');
+    const textAt = (a: number, b: number) => editor.state.doc.textBetween(a, b, '\n\n', ' ');
+    const text = textAt(from, to);
     if (!text.trim()) return;
     const c = new AbortController();
     ctrl.current = c;
+    // 답을 기다리는 동안 문서를 고쳐도 고른 글의 자리를 따라간다
+    const range = trackRange(editor, { from, to });
     setPhase({ kind: 'busy', text: 'AI가 쓰는 중…' });
     try {
       const out = (await aiComplete(SYSTEM, `${instruction}\n\n<글>\n${text}\n</글>`, { signal: c.signal })).trim().replace(/^<글>\s*|\s*<\/글>$/g, '');
-      if (c.signal.aborted || !out) {
+      if (c.signal.aborted || !out || editor.isDestroyed) {
         setPhase({ kind: 'idle' });
         return;
       }
-      const id = applySuggestion(from, to, out);
-      setPhase(id ? { kind: 'done', changeId: id, text: out } : { kind: 'idle' });
+      const at = range.get();
+      if (!at || textAt(at.from, at.to) !== text) {
+        app.toast('기다리는 동안 고른 글이 바뀌어 AI 제안을 넣지 않았습니다. 다시 선택해 주세요.', 'warn', 6000);
+        setPhase({ kind: 'idle' });
+        return;
+      }
+      setPhase({ kind: 'done', changeId: applySuggestion(at.from, at.to, out), text: out });
     } catch (e: any) {
       if (!c.signal.aborted) app.toast(String(e?.message || e), 'error', 6000);
       setPhase({ kind: 'idle' });
     } finally {
+      range.stop();
       ctrl.current = null;
     }
   };
 
   /** from..to 를 'AI' 의 변경 제안으로 바꾼다 */
-  const applySuggestion = (from: number, to: number, out: string): string | null => {
+  const applySuggestion = (from: number, to: number, out: string): string => {
     const { state } = editor;
-    // 그 사이 글이 바뀌었으면 넣지 않는다
-    if (to > state.doc.content.size) return null;
     const schema = state.schema;
     const id = newChangeId();
     const author = `AI (${currentAi().model})`;
