@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
+import type { Editor } from '@tiptap/react';
 import { TextSelection } from '@tiptap/pm/state';
 import { Fragment, Slice } from '@tiptap/pm/model';
 import { useApp, useEditorTick } from '../app/hooks';
@@ -32,10 +33,13 @@ const SYSTEM = `당신은 한국어 문서 편집기 Kite 의 글쓰기 도우�
 
 type Phase = { kind: 'idle' } | { kind: 'menu' } | { kind: 'ask' } | { kind: 'busy'; text: string } | { kind: 'done'; changeId: string; text: string };
 
+/** 문서마다 하나씩 둔다: AI 답을 기다리는 동안 다른 탭으로 옮겨도 진행 상태와 제안은 고른 문서에 남는다 */
 export function SelectionBubble() {
-  const appState = useApp();
-  const tab = appState.active;
-  const editor = tab?.editor || null;
+  const { docs, activeId } = useApp();
+  return docs.map((d) => <Bubble key={d.id} editor={d.editor} active={d.id === activeId} />);
+}
+
+function Bubble({ editor, active }: { editor: Editor; active: boolean }) {
   useEditorTick(editor);
   const [phase, setPhase] = useState<Phase>({ kind: 'idle' });
   const [mouseDown, setMouseDown] = useState(false);
@@ -59,7 +63,15 @@ export function SelectionBubble() {
     };
   }, []);
 
-  if (!editor || appState.multiPage || appState.paletteOpen || appState.dialog) return null;
+  // 문서를 닫으면 받던 답도 멈춘다
+  useEffect(() => () => ctrl.current?.abort(), []);
+
+  // 다른 탭으로 옮기면 펼친 차림은 접는다
+  useEffect(() => {
+    if (!active) setPhase((p) => (p.kind === 'menu' || p.kind === 'ask' ? { kind: 'idle' } : p));
+  }, [active]);
+
+  if (!active || app.multiPage || app.paletteOpen || app.dialog) return null;
   const sel = editor.state.selection;
   const selKey = `${sel.from}-${sel.to}`;
   // 선택이 바뀌면 처음 상태로 (끝난 제안을 보여 주는 중이면 그 범위 안에서는 유지)
