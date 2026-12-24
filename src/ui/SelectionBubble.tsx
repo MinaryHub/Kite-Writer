@@ -6,6 +6,7 @@ import { app } from '../app/controller';
 import { Icon } from './Icon';
 import { aiAvailable, aiComplete, currentAi } from '../ai/client';
 import { reportAiResponse } from '../ai/report';
+import { trackRange } from '../editor/extensions/trackRange';
 import { listChanges, newChangeId, resolveChanges, TRACK_SKIP } from '../editor/extensions/trackChanges';
 
 /**
@@ -84,32 +85,39 @@ export function SelectionBubble() {
   const run = async (instruction: string) => {
     const { from, to } = editor.state.selection;
     if (from === to) return;
-    const text = editor.state.doc.textBetween(from, to, '\n\n', ' ');
+    const textAt = (a: number, b: number) => editor.state.doc.textBetween(a, b, '\n\n', ' ');
+    const text = textAt(from, to);
     if (!text.trim()) return;
     const c = new AbortController();
     ctrl.current = c;
+    // 답을 기다리는 동안 문서를 고쳐도 고른 글의 자리를 따라간다
+    const range = trackRange(editor, { from, to });
     setPhase({ kind: 'busy', text: 'AI가 쓰는 중…' });
     try {
       const out = (await aiComplete(SYSTEM, `${instruction}\n\n<글>\n${text}\n</글>`, { signal: c.signal })).trim().replace(/^<글>\s*|\s*<\/글>$/g, '');
-      if (c.signal.aborted || !out) {
+      if (c.signal.aborted || !out || editor.isDestroyed) {
         setPhase({ kind: 'idle' });
         return;
       }
-      const id = applySuggestion(from, to, out);
-      setPhase(id ? { kind: 'done', changeId: id, text: out } : { kind: 'idle' });
+      const at = range.get();
+      if (!at || textAt(at.from, at.to) !== text) {
+        app.toast('기다리는 동안 고른 글이 바뀌어 AI 제안을 넣지 않았습니다. 다시 선택해 주세요.', 'warn', 6000);
+        setPhase({ kind: 'idle' });
+        return;
+      }
+      setPhase({ kind: 'done', changeId: applySuggestion(at.from, at.to, out), text: out });
     } catch (e: any) {
       if (!c.signal.aborted) app.toast(String(e?.message || e), 'error', 6000);
       setPhase({ kind: 'idle' });
     } finally {
+      range.stop();
       ctrl.current = null;
     }
   };
 
   /** from..to 를 'AI' 의 변경 제안으로 바꾼다 */
-  const applySuggestion = (from: number, to: number, out: string): string | null => {
+  const applySuggestion = (from: number, to: number, out: string): string => {
     const { state } = editor;
-    // 그 사이 글이 바뀌었으면 넣지 않는다
-    if (to > state.doc.content.size) return null;
     const schema = state.schema;
     const id = newChangeId();
     const author = `AI (${currentAi().model})`;
