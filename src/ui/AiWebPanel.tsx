@@ -1,4 +1,4 @@
-import { createElement, useEffect, useRef, useState } from 'react';
+import { createElement, useEffect, useMemo, useRef, useState } from 'react';
 import { useApp } from '../app/hooks';
 import { app } from '../app/controller';
 import { platform } from '../platform';
@@ -77,6 +77,12 @@ const GET_SELECTION = `(() => {
 
 const MAX_PASTE = 300000;
 
+/**
+ * 서비스마다 마지막으로 보던 자리. 패널을 닫거나 방식·서비스를 바꾸면 webview 가 사라지므로,
+ * 다시 열 때 새 대화가 아니라 하던 대화로 돌아간다 (앱을 끄면 잊는다)
+ */
+const lastUrl: Record<string, string> = {};
+
 async function ensureWebConsent(s: Service): Promise<boolean> {
   if (lsGet('consent:' + s.id) === '1') return true;
   const r = await app.confirm(
@@ -119,10 +125,17 @@ export function AiWebPanel() {
   const service = services.find((s) => s.id === sid) || services[0];
   const shown = !!service && !!opened[service.id];
 
-  // 웹 대화창의 상태 (불러오는 중·실패)
+  // 띄울 주소는 붙일 때 한 번만 정한다 (src 를 바꾸면 보던 페이지가 다시 열린다)
+  const src = useMemo(() => (service ? lastUrl[service.id] || service.url : ''), [service?.id, shown]);
+
+  // 웹 대화창의 상태 (불러오는 중·실패)와 보던 자리
   useEffect(() => {
     const wv = ref.current;
-    if (!wv || !shown) return;
+    if (!wv || !shown || !service) return;
+    const seen = (e: any) => {
+      // 로그인 화면 같은 다른 사이트는 시작 주소로 쓸 수 없다 (메인 프로세스가 막는다)
+      if (e.isMainFrame !== false && new URL(e.url).origin === new URL(service.url).origin) lastUrl[service.id] = e.url;
+    };
     const start = () => {
       setLoading(true);
       setFailed(null);
@@ -135,10 +148,14 @@ export function AiWebPanel() {
     wv.addEventListener('did-start-loading', start);
     wv.addEventListener('did-stop-loading', stop);
     wv.addEventListener('did-fail-load', fail);
+    wv.addEventListener('did-navigate', seen);
+    wv.addEventListener('did-navigate-in-page', seen);
     return () => {
       wv.removeEventListener('did-start-loading', start);
       wv.removeEventListener('did-stop-loading', stop);
       wv.removeEventListener('did-fail-load', fail);
+      wv.removeEventListener('did-navigate', seen);
+      wv.removeEventListener('did-navigate-in-page', seen);
     };
   }, [shown, service?.id]);
 
@@ -183,7 +200,7 @@ export function AiWebPanel() {
   const takeAnswer = async (replace: boolean) => {
     const wv = ref.current;
     if (!wv || !shown) return;
-    // 단추의 켜짐·꺼짐은 문서의 선택이 바뀔 때마다 다시 그려지지 않으므로, 누를 때 확인한다
+    // 단추의 켜짐·꺼짐은 문서의 선택이 바뀔 때마다 다시 그려지지 않으므로, 답을 읽어 오기 전에 확인한다
     if (replace && (!app.active || app.active.editor.state.selection.empty)) {
       app.toast('문서에서 바꿀 부분을 먼저 선택하세요.', 'warn');
       return;
@@ -198,7 +215,7 @@ export function AiWebPanel() {
       app.toast('웹 대화창에서 문서에 넣을 답을 마우스로 끌어 고른 뒤 누르세요.', 'warn', 5000);
       return;
     }
-    if (!insertAiHtml(sanitizeAiHtml(html), replace)) app.toast('넣을 내용이 없습니다.', 'warn');
+    insertAiHtml(sanitizeAiHtml(html), replace);
   };
 
   const logout = async () => {
@@ -208,6 +225,7 @@ export function AiWebPanel() {
     ]);
     if (r !== 'ok') return;
     await api.aiWebClear();
+    for (const id of Object.keys(lastUrl)) delete lastUrl[id];
     ref.current?.loadURL(service.url).catch(() => {});
     app.toast('로그인 정보를 지웠습니다.');
   };
@@ -253,7 +271,7 @@ export function AiWebPanel() {
       {shown ? (
         <div className="ai-web-view">
           {/* partition·allowpopups 는 붙기 전에 정해져야 한다. 주소는 메인 프로세스가 허용 목록으로 검사한다 */}
-          {createElement('webview', { key: service.id, ref, src: service.url, partition: PARTITION, allowpopups: 'true', className: 'ai-webview' })}
+          {createElement('webview', { key: service.id, ref, src, partition: PARTITION, allowpopups: 'true', className: 'ai-webview' })}
           {failed && (
             <div className="ai-web-fail">
               <b>{service.label} 을(를) 열지 못했습니다.</b>

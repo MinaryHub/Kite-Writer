@@ -16,7 +16,7 @@ const lsGet = (k: string, d: string) => {
   }
 };
 
-const DEFAULT_MODEL: Record<AiProvider, string> = {
+export const DEFAULT_MODEL: Record<AiProvider, string> = {
   claude: 'claude-opus-5-5',
   openai: 'gpt-5.5',
   gemini: 'gemini-flash-latest',
@@ -47,6 +47,8 @@ export async function aiComplete(system: string, user: string, opts: { signal?: 
     if (!keys || keys[provider] === 'none') throw new Error('AI API 키가 없습니다. AI 도우미(도구 → AI 도우미)의 설정에서 키를 넣어 주세요.');
   }
   if (!(await ensureAiConsent(provider))) throw new Error('AI로 보내지 않았습니다 (동의하지 않음).');
+  // 키를 확인하거나 동의를 묻는 사이에 멈췄으면 보내지 않는다
+  if (opts.signal?.aborted) return '';
   const id = `once-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
   let text = '';
   return new Promise<string>((resolve, reject) => {
